@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::domain::{
     gates::{GateOutcome, GateReport},
-    parity::ExpectedCourseCanary,
+    parity::{ExpectedCourseCanary, ExpectedEntityCanary},
     types::{Gpa, LetterCounts, PdfPage, SectionRecord, SectionReporting},
 };
 
@@ -571,6 +571,76 @@ pub async fn select_site_canaries(
             .await?;
         for row in &rows {
             out.push(canary_from_row(row)?);
+        }
+    }
+    conn.close().await?;
+    Ok(out)
+}
+
+macro_rules! letter_sums {
+    () => {
+        "sum(a_count) AS a, sum(ab_count) AS ab, sum(b_count) AS b, sum(bc_count) AS bc, \
+         sum(c_count) AS c, sum(d_count) AS d, sum(f_count) AS f"
+    };
+}
+
+/// Instructor, subject and semester headline queries: path, label, term
+/// code and A to F sums, with a `LIMIT ?`.
+const ENTITY_CANARY_QUERIES: [&str; 3] = [
+    concat!(
+        "SELECT '/instructors/' || i.code AS path, i.name AS label, 0 AS term_code, ",
+        letter_sums!(),
+        " FROM mv_instructor_terms t JOIN instructors i USING (instructor_id)
+         GROUP BY i.instructor_id
+         HAVING sum(a_count + ab_count + b_count + bc_count + c_count + d_count + f_count) >= 200
+         ORDER BY substr(i.code, 2) LIMIT ?"
+    ),
+    concat!(
+        "SELECT '/subjects/' || s.subject_code AS path, s.name AS label, 0 AS term_code, ",
+        letter_sums!(),
+        " FROM mv_subject_terms t JOIN subjects s USING (subject_code)
+         GROUP BY s.subject_code
+         HAVING sum(a_count + ab_count + b_count + bc_count + c_count + d_count + f_count) >= 200
+         ORDER BY s.subject_code DESC LIMIT ?"
+    ),
+    concat!(
+        "SELECT '/terms/' || term_code AS path, 'term ' || term_code AS label, term_code, ",
+        letter_sums!(),
+        " FROM mv_subject_terms
+         GROUP BY term_code
+         HAVING sum(a_count + ab_count + b_count + bc_count + c_count + d_count + f_count) > 0
+         ORDER BY term_code DESC LIMIT ?"
+    ),
+];
+
+/// Instructor, subject and semester pages to check, with their all-time
+/// headline GPA: `per_kind` of each, spread across the alphabet or terms.
+pub async fn select_entity_canaries(
+    db_path: &Path,
+    per_kind: usize,
+) -> Result<Vec<ExpectedEntityCanary>, SqliteCensusError> {
+    let url = format!("sqlite://{}?mode=ro", db_path.display());
+    let mut conn = SqliteConnection::connect(&url).await?;
+    let limit = i64::try_from(per_kind.max(1)).unwrap_or(4);
+    let mut out = Vec::new();
+    for sql in ENTITY_CANARY_QUERIES {
+        for row in sqlx::query(sql).bind(limit).fetch_all(&mut conn).await? {
+            let gpa = gpa_from_counts([
+                row.try_get("a")?,
+                row.try_get("ab")?,
+                row.try_get("b")?,
+                row.try_get("bc")?,
+                row.try_get("c")?,
+                row.try_get("d")?,
+                row.try_get("f")?,
+            ]);
+            let Some(expected_gpa) = gpa else { continue };
+            out.push(ExpectedEntityCanary {
+                label: row.try_get("label")?,
+                path: row.try_get("path")?,
+                term_code: u16::try_from(row.try_get::<i64, _>("term_code")?).unwrap_or(0),
+                expected_gpa,
+            });
         }
     }
     conn.close().await?;
