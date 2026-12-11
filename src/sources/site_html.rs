@@ -1,11 +1,16 @@
 //! Fetches and parses live Madgrades canary course HTML pages to verify
 //! cumulative hero GPA (`.numeral.big`), selected-term `#sources` MathML
 //! equation results (`<mn class="sc-result">`), and exact Registrar PDF
-//! page citation links (`/sources/pdf/<term>.pdf#page=<N>`).
+//! page citation links (`/sources/pdf/<term>.pdf#page=<N>`). Instructor,
+//! subject and semester pages are checked the same way for their headline
+//! GPA, its `†` link and their `#sources` math.
 
 use thiserror::Error;
 
-use crate::domain::{parity::SiteCourseObservation, types::Gpa};
+use crate::domain::{
+    parity::{SiteCourseObservation, SiteEntityObservation},
+    types::Gpa,
+};
 
 #[derive(Debug, Error)]
 pub enum SiteFetchError {
@@ -31,9 +36,7 @@ pub fn course_code_url(base_url: &str, course_code: &str, term_code: u16) -> Str
 
 /// Pure HTML parser for a rendered Madgrades course page.
 pub fn parse_course_html(url: String, html: &str) -> SiteCourseObservation {
-    let rendered_gpa = extract_between(html, r#"class="numeral big">"#, "</span>")
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .and_then(|v| Gpa::new(v).ok());
+    let rendered_gpa = headline_gpa(html);
     let mathml_gpa = extract_between(html, r#"class="sc-result">"#, "</mn>")
         .and_then(|s| s.trim().parse::<f64>().ok())
         .and_then(|v| Gpa::new(v).ok());
@@ -43,6 +46,38 @@ pub fn parse_course_html(url: String, html: &str) -> SiteCourseObservation {
         rendered_gpa,
         mathml_gpa,
         pdf_hrefs,
+    }
+}
+
+/// The page's headline GPA: the first `numeral big` span, whatever scoped
+/// classes or attributes follow (the site's `GpaValue` adds both).
+fn headline_gpa(html: &str) -> Option<Gpa> {
+    let idx = html.find(r#"class="numeral big"#)?;
+    let rest = &html[idx..];
+    let open_end = rest.find('>')?;
+    let rest = &rest[open_end + 1..];
+    let close = rest.find("</span>")?;
+    rest[..close]
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .and_then(|v| Gpa::new(v).ok())
+}
+
+/// Pure HTML parser for a rendered instructor, subject or semester page.
+pub fn parse_entity_html(url: String, html: &str) -> SiteEntityObservation {
+    let footnote = html
+        .find(r#"class="gpa-footnote"#)
+        .map(|idx| &html[idx..])
+        .and_then(|rest| rest.find('>').map(|end| &rest[..end]));
+    SiteEntityObservation {
+        url,
+        rendered_gpa: headline_gpa(html),
+        mathml_gpa: extract_between(html, r#"class="sc-result">"#, "</mn>")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .and_then(|v| Gpa::new(v).ok()),
+        cites_headline: footnote.is_some_and(|tag| tag.contains(r##"href="#sources""##))
+            && html.contains(r#"id="sources""#),
     }
 }
 
@@ -78,6 +113,27 @@ pub async fn fetch_course_canary(
     term_code: u16,
 ) -> Result<SiteCourseObservation, SiteFetchError> {
     let url = course_code_url(base_url, course_code, term_code);
+    let (final_url, html) = fetch_html(client, url).await?;
+    Ok(parse_course_html(final_url, &html))
+}
+
+/// Fetches a live instructor, subject or semester page at `path`.
+pub async fn fetch_entity_canary(
+    client: &reqwest::Client,
+    base_url: &str,
+    path: &str,
+) -> Result<SiteEntityObservation, SiteFetchError> {
+    let url = format!("{}{path}", base_url.trim_end_matches('/'));
+    let (final_url, html) = fetch_html(client, url).await?;
+    Ok(parse_entity_html(final_url, &html))
+}
+
+/// GETs `url`, following redirects and retrying briefly on HTTP 429, and
+/// returns the final URL and body.
+async fn fetch_html(
+    client: &reqwest::Client,
+    url: String,
+) -> Result<(String, String), SiteFetchError> {
     for attempt in 0_u32..3 {
         let resp = client
             .get(&url)
@@ -110,7 +166,7 @@ pub async fn fetch_course_canary(
             url: final_url.clone(),
             source,
         })?;
-        return Ok(parse_course_html(final_url, &html));
+        return Ok((final_url, html));
     }
     Err(SiteFetchError::Status { url, status: 429 })
 }
@@ -138,5 +194,28 @@ mod tests {
             obs.pdf_hrefs,
             eq(&vec!["/sources/pdf/1264.pdf#page=12".to_owned()])
         );
+    }
+
+    #[gtest]
+    fn parses_an_entity_page_headline_and_its_dagger() {
+        let html = r##"
+            <div class="gpa-value gpa astro-2fnx7xdh">
+              <span class="numeral big astro-2fnx7xdh" data-sources="#sources">3.27</span>
+              <sup class="gpa-sup astro-2fnx7xdh"><a class="gpa-footnote astro-2fnx7xdh" href="#sources" aria-label="View GPA calculation and sources">†</a></sup>
+            </div>
+            <details id="sources"><mn class="sc-result">3.27</mn></details>
+        "##;
+        let obs = parse_entity_html("https://beta.madgrades.com/subjects/266".to_owned(), html);
+        expect_that!(obs.rendered_gpa.unwrap().get(), eq(3.27));
+        expect_that!(obs.mathml_gpa.unwrap().get(), eq(3.27));
+        expect_that!(obs.cites_headline, eq(true));
+    }
+
+    #[gtest]
+    fn an_entity_page_without_a_dagger_does_not_cite_its_headline() {
+        let html = r#"<span class="numeral big">3.27</span><details id="sources"></details>"#;
+        let obs = parse_entity_html("https://beta.madgrades.com/subjects/266".to_owned(), html);
+        expect_that!(obs.rendered_gpa.unwrap().get(), eq(3.27));
+        expect_that!(obs.cites_headline, eq(false));
     }
 }

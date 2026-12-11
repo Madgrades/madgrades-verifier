@@ -13,7 +13,9 @@ use crate::{
     domain::{
         config::{AuditConfig, VisualDualCoderConfig},
         gates::evaluate_gates,
-        parity::{Finding, PipelineStage, check_site_canary, check_visual_agreement},
+        parity::{
+            Finding, PipelineStage, check_entity_canary, check_site_canary, check_visual_agreement,
+        },
         report::AuditReport,
         sampler::draw_stratified_samples,
         stats::{StratifiedEstimate, StratumAuditResult, WilsonInterval},
@@ -22,8 +24,10 @@ use crate::{
     sources::{
         csv_grades::{CsvSourceError, load_grades_dir},
         pdf_grand_total::check_pdf_grand_totals,
-        site_html::fetch_course_canary,
-        sqlite_census::{SqliteCensusError, run_sqlite_census, select_site_canaries},
+        site_html::{fetch_course_canary, fetch_entity_canary},
+        sqlite_census::{
+            SqliteCensusError, run_sqlite_census, select_entity_canaries, select_site_canaries,
+        },
         visual::VisualDualCoder,
     },
 };
@@ -205,6 +209,20 @@ async fn run_site_canaries(
             Err(err) => findings.push(Finding::DeterministicMismatch {
                 subject_and_number: canary.expected.label,
                 term_code: canary.expected.term_code,
+                stage: PipelineStage::SqliteToSiteHtml,
+                field: "http_fetch".to_owned(),
+                expected: "HTTP 200".to_owned(),
+                actual: err.to_string(),
+            }),
+        }
+    }
+    // Instructor, subject and semester pages cite their headline GPA too.
+    for expected in select_entity_canaries(db_path, (canary_count / 4).max(1)).await? {
+        match fetch_entity_canary(&client, site_url, &expected.path).await {
+            Ok(obs) => findings.push(check_entity_canary(&expected, &obs, tol)),
+            Err(err) => findings.push(Finding::DeterministicMismatch {
+                subject_and_number: expected.label,
+                term_code: expected.term_code,
                 stage: PipelineStage::SqliteToSiteHtml,
                 field: "http_fetch".to_owned(),
                 expected: "HTTP 200".to_owned(),

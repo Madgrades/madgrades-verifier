@@ -28,6 +28,9 @@ The checks and their thresholds live in [`verify.textproto`](verify.textproto).
    - A spread of course terms is fetched from a running site.
    - Each page's headline GPA, Sources calculation and Registrar PDF link
      must match the database.
+   - Instructor, subject and semester pages are fetched too. Each headline
+     GPA must match the database and its Sources result, and must carry a
+     † link to the page's Sources.
 
 Each run writes a Markdown and a JSON report. The exit code is nonzero if
 any gate fails.
