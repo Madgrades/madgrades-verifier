@@ -1,0 +1,64 @@
+[package]
+name = "madgrades-verifier"
+version = "0.1.0"
+edition = "2024"
+description = "Declarative end-to-end data accuracy verifier for Madgrades."
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.22.1"
+clap = { version = "4.6.10", features = ["derive"] }
+csv = "1.4.0"
+prost = "0.14.6"
+prost-reflect = { version = "0.16.5", features = ["text-format"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "json", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
+
+[build-dependencies]
+prost-build = "0.14.6"
+
+[dev-dependencies]
+googletest = "0.14.4"
+proptest = "1.6.0"
+tempfile = "3.27.0"
+
+[profile.release]
+overflow-checks = true
+
+[lints]
+workspace = true
+
+[workspace]
+members = [".", "xtask"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+doc_markdown = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+exit = "warn"
+mem_forget = "warn"
+unwrap_in_result = "warn"
+unused_result_ok = "warn"
+mod_module_files = "deny"

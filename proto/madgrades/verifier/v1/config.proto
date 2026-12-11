@@ -1,0 +1,112 @@
+syntax = "proto3";
+
+package madgrades.verifier.v1;
+
+enum Season {
+  SEASON_UNSPECIFIED = 0;
+  SEASON_FALL = 1;
+  SEASON_SPRING = 2;
+  SEASON_SUMMER = 3;
+}
+
+enum EntityKind {
+  ENTITY_KIND_UNSPECIFIED = 0;
+  ENTITY_KIND_COURSE = 1;
+  ENTITY_KIND_SUBJECT = 2;
+  ENTITY_KIND_INSTRUCTOR = 3;
+}
+
+message AuditConfig {
+  uint32 schema_version = 1;
+  uint64 seed = 2;
+  repeated ReleaseGate release_gates = 3;
+  repeated StratumSpec strata = 4;
+  VisualDualCoder visual_dual_coder = 5;
+}
+
+message ReleaseGate {
+  string name = 1;
+  oneof rule {
+    GpaRoundingGate gpa_rounding = 2;
+    TermVolumeDriftGate term_volume_drift = 3;
+    SubjectCoverageGate subject_coverage = 4;
+    CampusGpaDriftGate campus_gpa_drift = 5;
+    CountSumIntegrityGate count_sum_integrity = 6;
+  }
+}
+
+message GpaRoundingGate {
+  double max_abs_diff = 1;
+  double max_outlier_rate = 2;
+  bool scale_by_section_size = 3;
+  repeated string exclude_academic_groups = 4;
+}
+
+message TermVolumeDriftGate {
+  Season season = 1;
+  double max_pct_drop = 2;
+  double max_pct_spike = 3;
+}
+
+message SubjectCoverageGate {
+  Season season = 1;
+  uint32 min_subjects = 2;
+}
+
+message CampusGpaDriftGate {
+  Season season = 1;
+  double max_abs_delta = 2;
+}
+
+message CountSumIntegrityGate {
+  bool allow_redacted_zero = 1;
+  uint32 max_abs_count_diff = 2;
+  double max_outlier_rate = 3;
+  repeated string exclude_academic_groups = 4;
+}
+
+message StratumSpec {
+  string name = 1;
+  uint32 sample_size = 2;
+  oneof selector {
+    TermEraSelector term_era = 3;
+    NonLetterHeavySelector non_letter_heavy = 4;
+    RedactedSmallSectionSelector redacted = 5;
+    ClassSizeBandSelector class_size = 6;
+    EntityKindSelector entity_kind = 7;
+  }
+}
+
+message TermEraSelector {
+  uint32 first_year = 1;
+  uint32 last_year = 2;
+}
+
+message NonLetterHeavySelector {
+  double min_non_letter_share = 1;
+}
+
+message RedactedSmallSectionSelector {}
+
+message ClassSizeBandSelector {
+  uint32 min_grades = 1;
+  uint32 max_grades = 2;
+}
+
+message EntityKindSelector {
+  EntityKind kind = 1;
+}
+
+message VisualDualCoder {
+  oneof mode {
+    Disabled disabled = 1;
+    Enabled enabled = 2;
+  }
+  message Disabled {}
+  message Enabled {
+    string provider = 1;
+    string model = 2;
+    uint32 max_pages = 3;
+    double gpa_tolerance = 4;
+  }
+}

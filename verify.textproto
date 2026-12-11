@@ -1,0 +1,76 @@
+schema_version: 1
+seed: 20261210
+
+release_gates {
+  name: "count_sum_integrity"
+  count_sum_integrity {
+    allow_redacted_zero: true
+    max_abs_count_diff: 2
+    max_outlier_rate: 0.002
+    exclude_academic_groups: "LAW"
+  }
+}
+
+release_gates {
+  name: "registrar_gpa_rounding"
+  gpa_rounding {
+    max_abs_diff: 0.005
+    scale_by_section_size: true
+    max_outlier_rate: 0.03
+    exclude_academic_groups: "LAW"
+  }
+}
+
+release_gates {
+  name: "fall_volume_drift"
+  term_volume_drift { season: SEASON_FALL max_pct_drop: 8.0 max_pct_spike: 12.0 }
+}
+
+release_gates {
+  name: "spring_volume_drift"
+  term_volume_drift { season: SEASON_SPRING max_pct_drop: 8.0 max_pct_spike: 12.0 }
+}
+
+release_gates {
+  name: "fall_subject_coverage"
+  subject_coverage { season: SEASON_FALL min_subjects: 175 }
+}
+
+release_gates {
+  name: "spring_subject_coverage"
+  subject_coverage { season: SEASON_SPRING min_subjects: 175 }
+}
+
+release_gates {
+  name: "fall_campus_gpa_drift"
+  campus_gpa_drift { season: SEASON_FALL max_abs_delta: 0.08 }
+}
+
+release_gates {
+  name: "spring_campus_gpa_drift"
+  campus_gpa_drift { season: SEASON_SPRING max_abs_delta: 0.08 }
+}
+
+# Mutually exclusive, collectively exhaustive (MECE) era strata for primary-source
+# Registrar PDF extraction audits (60 per era = 180 total; 95% global LCB >= 98.35% at 0 errors).
+strata {
+  name: "era_1996_2005"
+  sample_size: 60
+  term_era { first_year: 1996 last_year: 2005 }
+}
+
+strata {
+  name: "era_2006_2015"
+  sample_size: 60
+  term_era { first_year: 2006 last_year: 2015 }
+}
+
+strata {
+  name: "era_2016_2026"
+  sample_size: 60
+  term_era { first_year: 2016 last_year: 2026 }
+}
+
+visual_dual_coder {
+  disabled {}
+}
