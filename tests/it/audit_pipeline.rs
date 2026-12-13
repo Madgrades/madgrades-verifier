@@ -5,9 +5,10 @@ use madgrades_verifier::{
     domain::{
         config::parse_textproto,
         parity::{Finding, VisualReadOutcome},
+        report::Stage,
         types::{Gpa, PdfPage, TermCode},
     },
-    runner::{RunOptions, run_audit},
+    runner::{RunOptions, VisualAudit, run_audit},
     sources::visual::FixtureVisualDualCoder,
 };
 use tempfile::tempdir;
@@ -63,13 +64,14 @@ async fn end_to_end_gates_mece_strata_and_visual_dual_coder() {
     let report = run_audit(
         &cfg,
         &RunOptions {
-            grades_dir: dir.path(),
+            grades_dir: Some(dir.path()),
             sqlite_db: None,
             pdf_dir: None,
             site_url: None,
+            site_cookie: None,
             canary_count: 0,
             target_term: None,
-            visual_coder: Some(&visual),
+            visual: VisualAudit::Run(&visual),
         },
     )
     .await
@@ -87,6 +89,171 @@ async fn end_to_end_gates_mece_strata_and_visual_dual_coder() {
         eq(true)
     );
     let md = report.to_markdown();
-    expect_that!(md, contains_substring("ALL PASSED"));
+    expect_that!(md, contains_substring("| `csv_gates` | PASS |"));
     expect_that!(md, contains_substring("VisualDualCoder"));
+    // The disagreement fails the audit stage, and so the run.
+    expect_that!(report.passed(), eq(false));
+    expect_that!(md, contains_substring("**Verdict: FAIL.**"));
+    expect_that!(
+        md,
+        contains_substring("| `pdf_visual_audit` | FAIL | 1 sections disagree or need review |")
+    );
+}
+
+#[gtest]
+#[tokio::test]
+async fn reports_stages_that_did_not_run_as_skipped_not_passed() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("1264.csv"),
+        format!(
+            "{HEADER}\
+1264,L&S,266,COMP SCI,COMPUTER SCIENCES,252,Intro to Computer Engineering,001,,20,false,3.500,50.0,10,0,0,50.0,10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1264-PDGR.csv:2 (page 12)\n"
+        ),
+    )
+    .unwrap();
+    let cfg = parse_textproto(
+        r#"
+        schema_version: 1
+        seed: 7
+        release_gates {
+          name: "count_sum_integrity"
+          count_sum_integrity { allow_redacted_zero: true }
+        }
+        visual_dual_coder { disabled {} }
+        "#,
+    )
+    .unwrap();
+
+    let report = run_audit(
+        &cfg,
+        &RunOptions {
+            grades_dir: Some(dir.path()),
+            sqlite_db: None,
+            pdf_dir: None,
+            site_url: None,
+            site_cookie: None,
+            canary_count: 16,
+            target_term: None,
+            visual: VisualAudit::Skipped("disabled in verify.textproto".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Nothing failed, so the run passes, but only the CSV gates count as
+    // passed; the rest are listed as skipped, with why.
+    expect_that!(report.passed(), eq(true));
+    expect_that!(
+        report.passed_stages().collect::<Vec<_>>(),
+        eq(&vec![Stage::CsvGates])
+    );
+    expect_that!(
+        report.skipped().collect::<Vec<_>>(),
+        eq(&vec![
+            (Stage::PdfGrandTotal, "no --pdf-dir"),
+            (Stage::SqliteCensus, "no --sqlite-db"),
+            (Stage::SiteCanaries, "no --sqlite-db"),
+            (Stage::PdfVisualAudit, "disabled in verify.textproto"),
+        ])
+    );
+    let md = report.to_markdown();
+    expect_that!(
+        md,
+        contains_substring("| `pdf_visual_audit` | SKIPPED | disabled in verify.textproto |")
+    );
+    expect_that!(
+        md,
+        contains_substring("Skipped, so not counted as passed: `pdf_grand_total`")
+    );
+    // A stage the caller requires fails the run when it didn't pass.
+    let mut required = report.clone();
+    required.require(&[Stage::SqliteCensus]);
+    expect_that!(required.passed, eq(false));
+    expect_that!(
+        required.to_markdown(),
+        contains_substring("Required to pass: sqlite_census.")
+    );
+
+    let json = serde_json::to_value(&report).unwrap();
+    expect_that!(json["passed"].as_bool(), some(eq(true)));
+    expect_that!(
+        json["stages"][4].to_string(),
+        eq(
+            r#"{"reason":"disabled in verify.textproto","stage":"pdf_visual_audit","status":"skipped"}"#
+        )
+    );
+}
+
+fn options(grades_dir: Option<&std::path::Path>) -> RunOptions<'_> {
+    RunOptions {
+        grades_dir,
+        sqlite_db: None,
+        pdf_dir: None,
+        site_url: None,
+        site_cookie: None,
+        canary_count: 16,
+        target_term: None,
+        visual: VisualAudit::Skipped("disabled in verify.textproto".to_owned()),
+    }
+}
+
+#[gtest]
+#[tokio::test]
+async fn a_run_that_checks_nothing_fails() {
+    let cfg = parse_textproto("schema_version: 1\nseed: 7").unwrap();
+    let report = run_audit(&cfg, &options(None)).await.unwrap();
+    expect_that!(report.passed_stages().count(), eq(0));
+    expect_that!(report.passed, eq(false));
+    expect_that!(
+        report.to_markdown(),
+        contains_substring("**Verdict: FAIL.** Passed: none.")
+    );
+}
+
+#[gtest]
+#[tokio::test]
+async fn an_empty_grades_dir_fails_the_csv_gates() {
+    let dir = tempdir().unwrap();
+    let cfg = parse_textproto(
+        r#"
+        schema_version: 1
+        seed: 7
+        release_gates {
+          name: "count_sum_integrity"
+          count_sum_integrity { allow_redacted_zero: true }
+        }
+        "#,
+    )
+    .unwrap();
+    let report = run_audit(&cfg, &options(Some(dir.path()))).await.unwrap();
+    expect_that!(report.passed, eq(false));
+    expect_that!(
+        report.to_markdown(),
+        contains_substring("| `csv_gates` | FAIL | --grades-dir has no sections |")
+    );
+}
+
+#[gtest]
+#[tokio::test]
+async fn a_pdf_dir_matching_no_term_fails_the_grand_total() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("1264.csv"),
+        format!(
+            "{HEADER}\
+1264,L&S,266,COMP SCI,COMPUTER SCIENCES,252,Intro to Computer Engineering,001,,20,false,3.500,50.0,10,0,0,50.0,10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1264-PDGR.csv:2 (page 12)\n"
+        ),
+    )
+    .unwrap();
+    let pdfs = tempdir().unwrap();
+    let cfg = parse_textproto("schema_version: 1\nseed: 7").unwrap();
+    let mut opts = options(Some(dir.path()));
+    opts.pdf_dir = Some(pdfs.path());
+    let report = run_audit(&cfg, &opts).await.unwrap();
+    expect_that!(report.passed, eq(false));
+    expect_that!(
+        report.to_markdown(),
+        contains_substring("| `pdf_grand_total` | FAIL | checked nothing |")
+    );
 }

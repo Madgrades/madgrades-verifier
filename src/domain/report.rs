@@ -11,9 +11,64 @@ use crate::domain::{
     stats::{StratifiedEstimate, StratumAuditResult},
 };
 
+/// A stage of the verifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Stage 1: the extractor CSV gates.
+    CsvGates,
+    /// Stage 1: each term's Registrar PDF Grand Total against its rows.
+    PdfGrandTotal,
+    /// Stage 2: the CSV to `course-db.sqlite` census.
+    SqliteCensus,
+    /// Stages 3 and 4: the live site canaries.
+    SiteCanaries,
+    /// Stage 1B: the primary-source PDF visual dual-coder audit.
+    PdfVisualAudit,
+}
+
+impl Stage {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::CsvGates => "csv_gates",
+            Self::PdfGrandTotal => "pdf_grand_total",
+            Self::SqliteCensus => "sqlite_census",
+            Self::SiteCanaries => "site_canaries",
+            Self::PdfVisualAudit => "pdf_visual_audit",
+        }
+    }
+}
+
+/// How a stage went. A skipped stage checked nothing, so it never counts as
+/// passed: the report lists it apart, with why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum StageStatus {
+    Passed,
+    Failed { reason: String },
+    Skipped { reason: String },
+}
+
+/// A stage and how it went.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageResult {
+    pub stage: Stage,
+    #[serde(flatten)]
+    pub status: StageStatus,
+}
+
 /// Complete verification report.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuditReport {
+    /// Every stage, in order, whether it ran or not.
+    pub stages: Vec<StageResult>,
+    /// The stages the caller required to pass (`--require`). Any other
+    /// status for one of them fails the run.
+    pub required: Vec<Stage>,
+    /// The verdict: [`Self::passed`], kept in the JSON so readers needn't
+    /// recompute it.
+    pub passed: bool,
     pub seed: u64,
     pub total_sections_scanned: usize,
     pub distinct_terms: usize,
@@ -30,6 +85,44 @@ pub struct AuditReport {
 }
 
 impl AuditReport {
+    /// Whether no stage failed, at least one passed, and every required
+    /// stage passed. Skipped stages don't fail the run on their own, and
+    /// aren't passes either: [`Self::skipped`] lists them.
+    pub fn passed(&self) -> bool {
+        let failed = self
+            .stages
+            .iter()
+            .any(|s| matches!(s.status, StageStatus::Failed { .. }));
+        let any_passed = self.passed_stages().next().is_some();
+        let required_passed = self
+            .required
+            .iter()
+            .all(|r| self.passed_stages().any(|p| p == *r));
+        !failed && any_passed && required_passed
+    }
+
+    /// Requires `stages` to pass, and records the verdict.
+    pub fn require(&mut self, stages: &[Stage]) {
+        self.required = stages.to_vec();
+        self.passed = self.passed();
+    }
+
+    /// The stages that passed.
+    pub fn passed_stages(&self) -> impl Iterator<Item = Stage> + '_ {
+        self.stages
+            .iter()
+            .filter(|s| s.status == StageStatus::Passed)
+            .map(|s| s.stage)
+    }
+
+    /// The stages that didn't run, with why.
+    pub fn skipped(&self) -> impl Iterator<Item = (Stage, &str)> + '_ {
+        self.stages.iter().filter_map(|s| match &s.status {
+            StageStatus::Skipped { reason } => Some((s.stage, reason.as_str())),
+            _ => None,
+        })
+    }
+
     pub fn all_gates_passed(&self) -> bool {
         self.csv_gates.iter().all(GateReport::passed)
             && self.sqlite_census_gates.iter().all(GateReport::passed)
@@ -54,32 +147,15 @@ impl AuditReport {
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "# Madgrades Verification Report\n");
-        let _ = writeln!(
-            out,
-            "- **Sections scanned:** {} across {} terms",
-            self.total_sections_scanned, self.distinct_terms
-        );
-        let _ = writeln!(out, "- **Sampling seed:** `{}`", self.seed);
-        let _ = writeln!(
-            out,
-            "- **Stage 1 CSV gates:** {}",
-            if self.csv_gates.iter().all(GateReport::passed) {
-                "ALL PASSED"
-            } else {
-                "FAILED"
-            }
-        );
-        if !self.sqlite_census_gates.is_empty() {
+        render_verdict(&mut out, self);
+        if self.total_sections_scanned > 0 {
             let _ = writeln!(
                 out,
-                "- **Stage 2 SQLite 100% census:** {}",
-                if self.sqlite_census_gates.iter().all(GateReport::passed) {
-                    "ALL PASSED"
-                } else {
-                    "FAILED"
-                }
+                "- **Sections scanned:** {} across {} terms",
+                self.total_sections_scanned, self.distinct_terms
             );
         }
+        let _ = writeln!(out, "- **Sampling seed:** `{}`", self.seed);
         if !self.site_canary_findings.is_empty() {
             let exact = self
                 .site_canary_findings
@@ -100,18 +176,15 @@ impl AuditReport {
                 est.lower_95 * 100.0,
                 est.total_sampled
             );
-        } else {
-            let _ = writeln!(
-                out,
-                "- **Primary-source PDF audit:** not run (visual dual-coder disabled)"
-            );
         }
 
-        render_gate_table(
-            &mut out,
-            "Stage 1: Extractor CSV Gates (100% of Sections)",
-            &self.csv_gates,
-        );
+        if !self.csv_gates.is_empty() {
+            render_gate_table(
+                &mut out,
+                "Stage 1: Extractor CSV Gates (100% of Sections)",
+                &self.csv_gates,
+            );
+        }
         if !self.sqlite_census_gates.is_empty() {
             render_gate_table(
                 &mut out,
@@ -152,6 +225,43 @@ impl AuditReport {
 
         out
     }
+}
+
+fn render_verdict(out: &mut String, report: &AuditReport) {
+    let passed: Vec<&str> = report.passed_stages().map(Stage::name).collect();
+    let skipped: Vec<String> = report
+        .skipped()
+        .map(|(stage, reason)| format!("`{}` ({reason})", stage.name()))
+        .collect();
+    let required: Vec<&str> = report.required.iter().map(|s| s.name()).collect();
+    if !required.is_empty() {
+        let _ = writeln!(out, "Required to pass: {}.\n", required.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "**Verdict: {}.** Passed: {}. Skipped, so not counted as passed: {}.\n",
+        if report.passed { "PASS" } else { "FAIL" },
+        if passed.is_empty() {
+            "none".to_owned()
+        } else {
+            passed.join(", ")
+        },
+        if skipped.is_empty() {
+            "none".to_owned()
+        } else {
+            skipped.join("; ")
+        },
+    );
+    let _ = writeln!(out, "| Stage | Status | Why |\n| --- | --- | --- |");
+    for s in &report.stages {
+        let (status, why) = match &s.status {
+            StageStatus::Passed => ("PASS", ""),
+            StageStatus::Failed { reason } => ("FAIL", reason.as_str()),
+            StageStatus::Skipped { reason } => ("SKIPPED", reason.as_str()),
+        };
+        let _ = writeln!(out, "| `{}` | {status} | {why} |", s.stage.name());
+    }
+    let _ = writeln!(out);
 }
 
 fn render_issues(out: &mut String, issues: &[&Finding]) {

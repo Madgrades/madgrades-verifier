@@ -549,6 +549,7 @@ const CANARY_QUERIES: [&str; 4] = [
      JOIN courses c ON c.course_id = ct.course_id
      WHERE (mc.a_count+mc.ab_count+mc.b_count+mc.bc_count+mc.c_count+mc.d_count+mc.f_count) = 0
        AND (mc.s_count+mc.u_count+mc.cr_count+mc.n_count+mc.p_count) > 0
+       AND (ct.s_count+ct.u_count+ct.cr_count+ct.n_count+ct.p_count) > 0
      ORDER BY c.code, ct.term_code DESC
      LIMIT ?",
 ];

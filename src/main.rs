@@ -1,10 +1,11 @@
 use std::{env, fs, path::PathBuf, process::ExitCode};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use madgrades_verifier::{
     domain::config::{VisualDualCoderConfig, parse_textproto},
-    runner::{RunOptions, run_audit},
+    domain::report::Stage,
+    runner::{RunOptions, VisualAudit, run_audit},
     sources::visual::{GeminiVisualDualCoder, VisualDualCoder},
 };
 
@@ -25,9 +26,11 @@ enum Command {
         /// Path to the declarative `verify.textproto` configuration.
         #[arg(long, default_value = "verify.textproto")]
         config: PathBuf,
-        /// Path to `madgrades-course-data/clean/grades`.
+        /// Path to `madgrades-course-data/clean/grades`. Without it, the
+        /// CSV gates, the census and the PDF audits are skipped, as for a
+        /// canary run against a live site.
         #[arg(long)]
-        grades_dir: PathBuf,
+        grades_dir: Option<PathBuf>,
         /// Optional path to `course-db.sqlite` for Stage 2 100% exact census + canary expectations.
         #[arg(long)]
         sqlite_db: Option<PathBuf>,
@@ -35,8 +38,12 @@ enum Command {
         #[arg(long)]
         pdf_dir: Option<PathBuf>,
         /// Optional live site base URL (e.g. http://127.0.0.1:8080 or https://staging.madgrades.com).
-        #[arg(long)]
+        #[arg(long, requires = "sqlite_db")]
         site_url: Option<String>,
+        /// A `Cookie` header for the canaries' requests, such as
+        /// `madgrades_check=release-canary`, which keeps the beta serving them.
+        #[arg(long)]
+        site_cookie: Option<String>,
         /// Number of diverse SQLite-backed live canary course-terms to verify over HTTP.
         #[arg(long, default_value_t = 16)]
         canary_count: usize,
@@ -49,6 +56,10 @@ enum Command {
         /// Optional path to write the JSON report.
         #[arg(long)]
         out_json: Option<PathBuf>,
+        /// A stage that must pass; any other status for it fails the run.
+        /// Repeat for each, such as `--require sqlite_census`.
+        #[arg(long = "require", value_enum)]
+        required: Vec<Stage>,
     },
 }
 
@@ -72,56 +83,67 @@ async fn run() -> Result<ExitCode> {
             sqlite_db,
             pdf_dir,
             site_url,
+            site_cookie,
             canary_count,
             target_term,
             out_md,
             out_json,
+            required,
         } => {
             let raw = fs::read_to_string(&config)
                 .with_context(|| format!("reading config {}", config.display()))?;
             let cfg = parse_textproto(&raw).context("parsing verify.textproto")?;
 
-            let visual_box: Option<Box<dyn VisualDualCoder>> =
-                match (&cfg.visual_dual_coder, pdf_dir.as_ref()) {
-                    (
-                        VisualDualCoderConfig::Enabled {
-                            provider,
-                            model,
-                            max_pages,
-                            ..
-                        },
-                        Some(dir),
-                    ) if provider == "gemini" => {
-                        if let Ok(api_key) = env::var("GEMINI_API_KEY")
-                            && !api_key.is_empty()
-                        {
-                            Some(Box::new(GeminiVisualDualCoder::new(
-                                api_key,
-                                model.clone(),
-                                dir.clone(),
-                                max_pages.get(),
-                            )?))
-                        } else {
-                            eprintln!("note: GEMINI_API_KEY not set; skipping visual dual-coder");
-                            None
-                        }
+            // A disabled audit is skipped and the report says so. An enabled one
+            // that can't run fails the run rather than passing without it.
+            let visual_box: Option<Box<dyn VisualDualCoder>> = match &cfg.visual_dual_coder {
+                _ if grades_dir.is_none() => None,
+                VisualDualCoderConfig::Disabled => None,
+                VisualDualCoderConfig::Enabled {
+                    provider,
+                    model,
+                    max_pages,
+                    ..
+                } => {
+                    if provider != "gemini" {
+                        bail!("visual_dual_coder's provider {provider:?} isn't supported");
                     }
-                    _ => None,
-                };
+                    let Some(dir) = pdf_dir.as_ref() else {
+                        bail!("visual_dual_coder is enabled, but --pdf-dir isn't set");
+                    };
+                    let api_key = env::var("GEMINI_API_KEY").unwrap_or_default();
+                    if api_key.is_empty() {
+                        bail!("visual_dual_coder is enabled, but GEMINI_API_KEY isn't set");
+                    }
+                    Some(Box::new(GeminiVisualDualCoder::new(
+                        api_key,
+                        model.clone(),
+                        dir.clone(),
+                        max_pages.get(),
+                    )?))
+                }
+            };
+            let visual = match visual_box.as_deref() {
+                Some(coder) => VisualAudit::Run(coder),
+                None if grades_dir.is_none() => VisualAudit::Skipped("no --grades-dir".to_owned()),
+                None => VisualAudit::Skipped("disabled in verify.textproto".to_owned()),
+            };
 
-            let report = run_audit(
+            let mut report = run_audit(
                 &cfg,
                 &RunOptions {
-                    grades_dir: &grades_dir,
+                    grades_dir: grades_dir.as_deref(),
                     sqlite_db: sqlite_db.as_deref(),
                     pdf_dir: pdf_dir.as_deref(),
                     site_url: site_url.as_deref(),
+                    site_cookie: site_cookie.as_deref(),
                     canary_count,
                     target_term,
-                    visual_coder: visual_box.as_deref(),
+                    visual,
                 },
             )
             .await?;
+            report.require(&required);
 
             let md = report.to_markdown();
             if let Some(path) = out_md {
@@ -136,10 +158,7 @@ async fn run() -> Result<ExitCode> {
                     .with_context(|| format!("writing json report {}", path.display()))?;
             }
 
-            if report.all_gates_passed()
-                && !report.has_deterministic_mismatches()
-                && !report.has_visual_flags()
-            {
+            if report.passed {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Ok(ExitCode::FAILURE)

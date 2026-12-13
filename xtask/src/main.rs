@@ -61,6 +61,9 @@ enum Task {
         /// Optional JSON report output path.
         #[arg(long)]
         out_json: Option<PathBuf>,
+        /// A stage that must pass, passed on to the verifier's `--require`.
+        #[arg(long = "require")]
+        required: Vec<String>,
     },
 }
 
@@ -138,6 +141,7 @@ async fn run() -> Result<ExitCode> {
             canary_count,
             out_md,
             out_json,
+            required,
         } => {
             let grades = grades_dir.unwrap_or(default_grades);
             let cache = cache_dir.unwrap_or(default_cache);
@@ -153,6 +157,7 @@ async fn run() -> Result<ExitCode> {
                 canary_count,
                 out_md.as_deref(),
                 out_json.as_deref(),
+                &required,
             )
             .await
         }
@@ -544,6 +549,7 @@ async fn run_verify(
     canary_count: usize,
     out_md: Option<&Path>,
     out_json: Option<&Path>,
+    required: &[String],
 ) -> Result<ExitCode> {
     let course_data_dir = cache_dir.join("course-data");
     let sqlite_db = newest_sqlite_file(&course_data_dir)
@@ -576,6 +582,9 @@ async fn run_verify(
     }
     if let Some(json) = out_json {
         cmd.arg("--out-json").arg(json);
+    }
+    for stage in required {
+        cmd.arg("--require").arg(stage);
     }
     let status = cmd.status().context("running madgrades-verifier")?;
     Ok(if status.success() {

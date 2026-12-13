@@ -1,6 +1,7 @@
 //! Fetches and parses live Madgrades canary course HTML pages to verify
 //! cumulative hero GPA (`.numeral.big`), selected-term `#sources` MathML
-//! equation results (`<mn class="sc-result">`), and exact Registrar PDF
+//! equation results (`<mn class="math-result">` in the section the headline's
+//! `data-sources` names), and exact Registrar PDF
 //! page citation links (`/sources/pdf/<term>.pdf#page=<N>`). Instructor,
 //! subject and semester pages are checked the same way for their headline
 //! GPA, its `†` link and their `#sources` math.
@@ -37,9 +38,7 @@ pub fn course_code_url(base_url: &str, course_code: &str, term_code: u16) -> Str
 /// Pure HTML parser for a rendered Madgrades course page.
 pub fn parse_course_html(url: String, html: &str) -> SiteCourseObservation {
     let rendered_gpa = headline_gpa(html);
-    let mathml_gpa = extract_between(html, r#"class="sc-result">"#, "</mn>")
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .and_then(|v| Gpa::new(v).ok());
+    let mathml_gpa = sources_result(html);
     let pdf_hrefs = extract_pdf_hrefs(html);
     SiteCourseObservation {
         url,
@@ -73,12 +72,22 @@ pub fn parse_entity_html(url: String, html: &str) -> SiteEntityObservation {
     SiteEntityObservation {
         url,
         rendered_gpa: headline_gpa(html),
-        mathml_gpa: extract_between(html, r#"class="sc-result">"#, "</mn>")
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .and_then(|v| Gpa::new(v).ok()),
+        mathml_gpa: sources_result(html),
         cites_headline: footnote.is_some_and(|tag| tag.contains(r##"href="#sources""##))
             && html.contains(r#"id="sources""#),
     }
+}
+
+/// The GPA the Sources section cites for the headline: the first
+/// `math-result` in the section whose id the headline's `data-sources` names.
+fn sources_result(html: &str) -> Option<Gpa> {
+    let class = html.find(r#"class="numeral big"#)?;
+    let tag = &html[html[..class].rfind('<')?..];
+    let id = extract_between(&tag[..tag.find('>')?], r##"data-sources="#"##, "\"")?;
+    let section = &html[html.find(&format!(r#"id="{id}""#))?..];
+    extract_between(section, r#"class="math-result">"#, "</mn>")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .and_then(|v| Gpa::new(v).ok())
 }
 
 fn extract_between<'a>(haystack: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -179,11 +188,14 @@ mod tests {
 
     #[gtest]
     fn parses_rendered_gpa_mathml_and_exact_pdf_page_href() {
-        let html = r#"
-            <span class="numeral big">3.36</span>
-            <mn class="sc-result">3.41</mn>
+        // The citation list's rows come first, newest term first; the
+        // headline cites the selected term's section.
+        let html = r##"
+            <span class="numeral big astro-2fnx7xdh" data-sources="#sources-selection">3.36</span>
+            <li id="gpa-term-1264"><mn class="math-result">3.90</mn></li>
+            <section id="sources-selection"><mn class="math-result">3.41</mn></section>
             <a href="/sources/pdf/1264.pdf#page=12">Grade Report p. 12</a>
-        "#;
+        "##;
         let obs = parse_course_html(
             "https://staging.madgrades.com/courses/ixjw".to_owned(),
             html,
@@ -203,7 +215,7 @@ mod tests {
               <span class="numeral big astro-2fnx7xdh" data-sources="#sources">3.27</span>
               <sup class="gpa-sup astro-2fnx7xdh"><a class="gpa-footnote astro-2fnx7xdh" href="#sources" aria-label="View GPA calculation and sources">†</a></sup>
             </div>
-            <details id="sources"><mn class="sc-result">3.27</mn></details>
+            <details id="sources"><mn class="math-result">3.27</mn></details>
         "##;
         let obs = parse_entity_html("https://beta.madgrades.com/subjects/266".to_owned(), html);
         expect_that!(obs.rendered_gpa.unwrap().get(), eq(3.27));
@@ -217,5 +229,20 @@ mod tests {
         let obs = parse_entity_html("https://beta.madgrades.com/subjects/266".to_owned(), html);
         expect_that!(obs.rendered_gpa.unwrap().get(), eq(3.27));
         expect_that!(obs.cites_headline, eq(false));
+    }
+
+    #[gtest]
+    fn reads_data_sources_before_the_class() {
+        let html = r##"<span data-sources="#s" class="numeral big">3.36</span>
+            <section id="s"><mn class="math-result">3.36</mn></section>"##;
+        let obs = parse_course_html("https://madgrades.com/courses/ixjw".to_owned(), html);
+        expect_that!(obs.mathml_gpa.unwrap().get(), eq(3.36));
+    }
+
+    #[gtest]
+    fn a_headline_without_a_sources_section_has_no_mathml_gpa() {
+        let html = r#"<span class="numeral big">3.36</span><mn class="math-result">3.36</mn>"#;
+        let obs = parse_course_html("https://madgrades.com/courses/ixjw".to_owned(), html);
+        expect_that!(obs.mathml_gpa, none());
     }
 }

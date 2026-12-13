@@ -32,8 +32,26 @@ The checks and their thresholds live in [`verify.textproto`](verify.textproto).
      GPA must match the database and its Sources result, and must carry a
      † link to the page's Sources.
 
-Each run writes a Markdown and a JSON report. The exit code is nonzero if
-any gate fails.
+Each run writes a Markdown and a JSON report. Each stage is passed, failed
+or skipped:
+
+- A stage is skipped when its input wasn't given, such as the PDF Grand
+  Total check without `--pdf-dir`, or when `verify.textproto` turns it off.
+  The report names it and says why.
+- A skipped stage never counts as passed. The verdict line lists the passed
+  stages apart from the skipped ones.
+- A stage that ran but checked nothing fails. Examples: canaries that
+  selected no course pages or no other pages, a `--pdf-dir` that matches no
+  term, or an empty `--grades-dir`.
+- A canary redirected off `--site-url`, as from the beta to production,
+  fails.
+- With `--grades-dir`, the visual dual-coder, once enabled, fails the run if
+  it can't run, for example without `GEMINI_API_KEY`. Without
+  `--grades-dir`, it is skipped like the other CSV stages.
+
+The run fails if any stage fails, if no stage passed, or if a stage named
+with `--require` (repeatable, such as `--require site_canaries`) didn't
+pass. The JSON report carries the verdict as `passed`.
 
 ## Running it
 
@@ -57,6 +75,16 @@ To run single stages against data you already have:
 ```sh
 cargo run -- run --grades-dir madgrades-course-data/clean/grades \
   --sqlite-db course-db.sqlite --site-url http://127.0.0.1:8080
+```
+
+To check a live site against a release without the CSVs, leave out
+`--grades-dir`; the CSV gates, census and PDF audits are then skipped.
+`--site-cookie` sends a cookie with each page request. For example, the
+beta's check cookie keeps the beta from redirecting requests to production:
+
+```sh
+cargo run -- run --sqlite-db course-db.sqlite --site-url https://beta.madgrades.com \
+  --site-cookie madgrades_check=release-canary --require site_canaries
 ```
 
 `cargo run -- run --help` lists the other options:
