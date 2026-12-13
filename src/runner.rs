@@ -79,22 +79,28 @@ fn skipped(stage: Stage, reason: &str) -> StageResult {
     }
 }
 
+/// How a stage of gates went: failed if any gate failed or none checked
+/// anything, since a gate skipped for want of a baseline checked nothing.
 fn from_gates(stage: Stage, gates: &[GateReport]) -> StageResult {
-    let failed: Vec<&str> = gates
-        .iter()
-        .filter(|g| !g.passed())
-        .map(|g| g.name.as_str())
-        .collect();
-    let status = if gates.is_empty() {
-        StageStatus::Failed {
-            reason: "produced no checks".to_owned(),
-        }
-    } else if failed.is_empty() {
-        StageStatus::Passed
-    } else {
+    let names = |keep: fn(&GateOutcome) -> bool| -> Vec<&str> {
+        gates
+            .iter()
+            .filter(|g| keep(&g.outcome))
+            .map(|g| g.name.as_str())
+            .collect()
+    };
+    let failed = names(|o| matches!(o, GateOutcome::Failed { .. }));
+    let skipped = names(|o| matches!(o, GateOutcome::SkippedNoBaseline { .. }));
+    let status = if !failed.is_empty() {
         StageStatus::Failed {
             reason: format!("failed: {}", failed.join(", ")),
         }
+    } else if skipped.len() == gates.len() {
+        StageStatus::Failed {
+            reason: "checked nothing".to_owned(),
+        }
+    } else {
+        StageStatus::Passed
     };
     StageResult { stage, status }
 }
@@ -122,17 +128,27 @@ pub async fn run_audit(
     let mut csv_gates = Vec::new();
     if opts.grades_dir.is_some() {
         csv_gates = evaluate_gates(&config.release_gates, &records);
-        stages.push(from_gates(Stage::CsvGates, &csv_gates));
+        stages.push(if records.is_empty() {
+            StageResult {
+                stage: Stage::CsvGates,
+                status: StageStatus::Failed {
+                    reason: "--grades-dir has no sections".to_owned(),
+                },
+            }
+        } else {
+            from_gates(Stage::CsvGates, &csv_gates)
+        });
     } else {
         stages.push(skipped(Stage::CsvGates, "no --grades-dir"));
     }
     match (opts.grades_dir, opts.pdf_dir) {
         (Some(_), Some(pdf_dir)) => {
+            // Asked for and matching no PDF, it checked nothing, which fails.
             let total = check_pdf_grand_totals(pdf_dir, &records);
-            stages.push(match &total.outcome {
-                GateOutcome::SkippedNoBaseline { reason } => skipped(Stage::PdfGrandTotal, reason),
-                _ => from_gates(Stage::PdfGrandTotal, std::slice::from_ref(&total)),
-            });
+            stages.push(from_gates(
+                Stage::PdfGrandTotal,
+                std::slice::from_ref(&total),
+            ));
             csv_gates.push(total);
         }
         (None, _) => stages.push(skipped(Stage::PdfGrandTotal, "no --grades-dir")),
@@ -166,8 +182,10 @@ pub async fn run_audit(
 
     let visual_stratified_estimate = StratifiedEstimate::compute(&visual_strata);
 
-    Ok(AuditReport {
+    let mut report = AuditReport {
         stages,
+        required: Vec::new(),
+        passed: false,
         seed: config.seed,
         total_sections_scanned: records.len(),
         distinct_terms,
@@ -177,7 +195,9 @@ pub async fn run_audit(
         visual_strata,
         visual_stratified_estimate,
         visual_findings,
-    })
+    };
+    report.require(&[]);
+    Ok(report)
 }
 
 /// Runs the live site canaries if it can, with how they went.
@@ -196,15 +216,15 @@ async fn canary_stage(opts: &RunOptions<'_>) -> Result<(StageResult, Vec<Finding
             Vec::new(),
         ));
     }
-    let findings =
+    let (findings, courses, entities) =
         run_site_canaries(db_path, site_url, opts.site_cookie, opts.canary_count).await?;
     let mismatches = findings
         .iter()
         .filter(|f| matches!(f, Finding::DeterministicMismatch { .. }))
         .count();
-    let status = if findings.is_empty() {
+    let status = if courses == 0 || entities == 0 {
         StageStatus::Failed {
-            reason: "selected no canary pages".to_owned(),
+            reason: format!("selected {courses} course and {entities} other pages; needs both"),
         }
     } else if mismatches > 0 {
         StageStatus::Failed {
@@ -352,11 +372,13 @@ async fn run_site_canaries(
     site_url: &str,
     site_cookie: Option<&str>,
     canary_count: usize,
-) -> Result<Vec<Finding>, RunnerError> {
+) -> Result<(Vec<Finding>, usize, usize), RunnerError> {
     let canaries = select_site_canaries(db_path, canary_count).await?;
     let mut headers = HeaderMap::new();
     if let Some(cookie) = site_cookie {
-        headers.insert(COOKIE, HeaderValue::from_str(cookie)?);
+        let mut value = HeaderValue::from_str(cookie)?;
+        value.set_sensitive(true);
+        headers.insert(COOKIE, value);
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -364,7 +386,8 @@ async fn run_site_canaries(
         .default_headers(headers)
         .build()?;
     let tol = Tolerance::DEFAULT_DISPLAY_GPA;
-    let mut findings = Vec::with_capacity(canaries.len());
+    let courses = canaries.len();
+    let mut findings = Vec::with_capacity(courses);
     for canary in canaries {
         match fetch_course_canary(
             &client,
@@ -374,6 +397,13 @@ async fn run_site_canaries(
         )
         .await
         {
+            Ok(obs) if !same_origin(&obs.url, site_url) => {
+                findings.push(left_the_site(
+                    canary.expected.label,
+                    canary.expected.term_code,
+                    &obs.url,
+                ));
+            }
             Ok(obs) => findings.push(check_site_canary(&canary.expected, &obs, tol)),
             Err(err) => findings.push(Finding::DeterministicMismatch {
                 subject_and_number: canary.expected.label,
@@ -386,8 +416,13 @@ async fn run_site_canaries(
         }
     }
     // Instructor, subject and semester pages cite their headline GPA too.
-    for expected in select_entity_canaries(db_path, (canary_count / 4).max(1)).await? {
+    let entities = select_entity_canaries(db_path, (canary_count / 4).max(1)).await?;
+    let entity_count = entities.len();
+    for expected in entities {
         match fetch_entity_canary(&client, site_url, &expected.path).await {
+            Ok(obs) if !same_origin(&obs.url, site_url) => {
+                findings.push(left_the_site(expected.label, expected.term_code, &obs.url));
+            }
             Ok(obs) => findings.push(check_entity_canary(&expected, &obs, tol)),
             Err(err) => findings.push(Finding::DeterministicMismatch {
                 subject_and_number: expected.label,
@@ -399,5 +434,76 @@ async fn run_site_canaries(
             }),
         }
     }
-    Ok(findings)
+    Ok((findings, courses, entity_count))
+}
+
+/// Whether `url` is on the site at `site_url`. A canary that was redirected
+/// elsewhere, such as from the beta to production, read another site.
+fn same_origin(url: &str, site_url: &str) -> bool {
+    match (reqwest::Url::parse(url), reqwest::Url::parse(site_url)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+fn left_the_site(label: String, term_code: u16, url: &str) -> Finding {
+    Finding::DeterministicMismatch {
+        subject_and_number: label,
+        term_code,
+        stage: PipelineStage::SqliteToSiteHtml,
+        field: "final_url".to_owned(),
+        expected: "a page on --site-url".to_owned(),
+        actual: url.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use googletest::prelude::*;
+
+    use super::*;
+
+    #[gtest]
+    fn tells_a_page_redirected_off_the_site() {
+        expect_that!(
+            same_origin(
+                "https://beta.madgrades.com/courses/a?x=1",
+                "https://beta.madgrades.com"
+            ),
+            eq(true)
+        );
+        expect_that!(
+            same_origin(
+                "https://madgrades.com/courses/a",
+                "https://beta.madgrades.com"
+            ),
+            eq(false)
+        );
+        expect_that!(
+            same_origin("http://127.0.0.1:8081/a", "http://127.0.0.1:8080"),
+            eq(false)
+        );
+    }
+
+    #[gtest]
+    fn gates_that_all_lacked_a_baseline_checked_nothing() {
+        let skipped = GateReport {
+            name: "fall_volume_drift".to_owned(),
+            outcome: GateOutcome::SkippedNoBaseline {
+                reason: "no prior terms".to_owned(),
+            },
+        };
+        expect_that!(
+            from_gates(Stage::CsvGates, std::slice::from_ref(&skipped)).status,
+            eq(&StageStatus::Failed {
+                reason: "checked nothing".to_owned()
+            })
+        );
+        expect_that!(
+            from_gates(Stage::CsvGates, &[]).status,
+            eq(&StageStatus::Failed {
+                reason: "checked nothing".to_owned()
+            })
+        );
+    }
 }

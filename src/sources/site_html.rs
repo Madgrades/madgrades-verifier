@@ -81,12 +81,9 @@ pub fn parse_entity_html(url: String, html: &str) -> SiteEntityObservation {
 /// The GPA the Sources section cites for the headline: the first
 /// `math-result` in the section whose id the headline's `data-sources` names.
 fn sources_result(html: &str) -> Option<Gpa> {
-    let headline = &html[html.find(r#"class="numeral big"#)?..];
-    let id = extract_between(
-        &headline[..headline.find('>')?],
-        r##"data-sources="#"##,
-        "\"",
-    )?;
+    let class = html.find(r#"class="numeral big"#)?;
+    let tag = &html[html[..class].rfind('<')?..];
+    let id = extract_between(&tag[..tag.find('>')?], r##"data-sources="#"##, "\"")?;
     let section = &html[html.find(&format!(r#"id="{id}""#))?..];
     extract_between(section, r#"class="math-result">"#, "</mn>")
         .and_then(|s| s.trim().parse::<f64>().ok())
@@ -232,6 +229,14 @@ mod tests {
         let obs = parse_entity_html("https://beta.madgrades.com/subjects/266".to_owned(), html);
         expect_that!(obs.rendered_gpa.unwrap().get(), eq(3.27));
         expect_that!(obs.cites_headline, eq(false));
+    }
+
+    #[gtest]
+    fn reads_data_sources_before_the_class() {
+        let html = r##"<span data-sources="#s" class="numeral big">3.36</span>
+            <section id="s"><mn class="math-result">3.36</mn></section>"##;
+        let obs = parse_course_html("https://madgrades.com/courses/ixjw".to_owned(), html);
+        expect_that!(obs.mathml_gpa.unwrap().get(), eq(3.36));
     }
 
     #[gtest]

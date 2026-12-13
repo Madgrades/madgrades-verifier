@@ -4,6 +4,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use madgrades_verifier::{
     domain::config::{VisualDualCoderConfig, parse_textproto},
+    domain::report::Stage,
     runner::{RunOptions, VisualAudit, run_audit},
     sources::visual::{GeminiVisualDualCoder, VisualDualCoder},
 };
@@ -37,7 +38,7 @@ enum Command {
         #[arg(long)]
         pdf_dir: Option<PathBuf>,
         /// Optional live site base URL (e.g. http://127.0.0.1:8080 or https://staging.madgrades.com).
-        #[arg(long)]
+        #[arg(long, requires = "sqlite_db")]
         site_url: Option<String>,
         /// A `Cookie` header for the canaries' requests, such as
         /// `madgrades_check=release-canary`, which keeps the beta serving them.
@@ -55,6 +56,10 @@ enum Command {
         /// Optional path to write the JSON report.
         #[arg(long)]
         out_json: Option<PathBuf>,
+        /// A stage that must pass; any other status for it fails the run.
+        /// Repeat for each, such as `--require sqlite_census`.
+        #[arg(long = "require", value_enum)]
+        required: Vec<Stage>,
     },
 }
 
@@ -83,6 +88,7 @@ async fn run() -> Result<ExitCode> {
             target_term,
             out_md,
             out_json,
+            required,
         } => {
             let raw = fs::read_to_string(&config)
                 .with_context(|| format!("reading config {}", config.display()))?;
@@ -91,6 +97,7 @@ async fn run() -> Result<ExitCode> {
             // A disabled audit is skipped and the report says so. An enabled one
             // that can't run fails the run rather than passing without it.
             let visual_box: Option<Box<dyn VisualDualCoder>> = match &cfg.visual_dual_coder {
+                _ if grades_dir.is_none() => None,
                 VisualDualCoderConfig::Disabled => None,
                 VisualDualCoderConfig::Enabled {
                     provider,
@@ -118,10 +125,11 @@ async fn run() -> Result<ExitCode> {
             };
             let visual = match visual_box.as_deref() {
                 Some(coder) => VisualAudit::Run(coder),
+                None if grades_dir.is_none() => VisualAudit::Skipped("no --grades-dir".to_owned()),
                 None => VisualAudit::Skipped("disabled in verify.textproto".to_owned()),
             };
 
-            let report = run_audit(
+            let mut report = run_audit(
                 &cfg,
                 &RunOptions {
                     grades_dir: grades_dir.as_deref(),
@@ -135,6 +143,7 @@ async fn run() -> Result<ExitCode> {
                 },
             )
             .await?;
+            report.require(&required);
 
             let md = report.to_markdown();
             if let Some(path) = out_md {
@@ -149,7 +158,7 @@ async fn run() -> Result<ExitCode> {
                     .with_context(|| format!("writing json report {}", path.display()))?;
             }
 
-            if report.passed() {
+            if report.passed {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Ok(ExitCode::FAILURE)
