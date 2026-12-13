@@ -175,7 +175,7 @@ pub struct ExpectedCourseCanary {
 /// Compares SQLite-backed expectations against a live rendered course page:
 /// - Hero `.numeral.big` GPA (exact 2-decimal rounding within `tolerance`):
 ///   the selected term's, since the page is filtered to it, else cumulative
-/// - Selected-term `#sources` `<mn class="sc-result">` MathML GPA
+/// - Selected-term Sources `<mn class="math-result">` MathML GPA
 /// - Exact Registrar PDF citation link `/sources/pdf/<term>.pdf#page=<N>`
 /// - Redacted / non-letter-only courses render no bogus GPA
 pub fn check_site_canary(
