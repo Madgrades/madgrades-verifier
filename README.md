@@ -16,14 +16,20 @@ The checks and their thresholds live in [`verify.textproto`](verify.textproto).
    - each fall and spring term has the volume, subject coverage and
      campus-wide GPA you'd expect next to the terms around it.
 2. **Database census.** Every CSV row is in `course-db.sqlite` exactly
-   once, with the same counts, cross-listings included.
+   once, the same in every field, and no other row is. Each linked row is on
+   a course listed under its own subject and number that term. Nothing here
+   checks who taught a section: the grade reports don't say.
 3. **Primary-source audit.**
-   - The grade counts in each Registrar PDF's last-page Grand Total match
-     the extracted rows exactly.
+   - The grade count in each Registrar PDF's last-page Grand Total matches
+     the extracted rows exactly, and its GPA and share of each letter fit
+     them. Four PDFs (1064, 1072, 1084 and 1094) print `#Name?` there, so
+     those terms must be at most 1% below the University Total instead.
+   - Every term has a PDF, and no fall or spring is missing between two.
    - A seeded, stratified sample of sections is checked against the PDFs:
      60 per era across 1996 to 2005, 2006 to 2015 and 2016 to 2026.
      That's 180 sections, enough to put the error rate under 2% with 95%
      confidence when none are wrong.
+     This is turned off in `verify.textproto`, so no run does it today.
 4. **Live canaries.**
    - A spread of course terms is fetched from a running site.
    - Each page's headline GPA, Sources calculation and Registrar PDF link
@@ -41,8 +47,9 @@ or skipped:
 - A skipped stage never counts as passed. The verdict line lists the passed
   stages apart from the skipped ones.
 - A stage that ran but checked nothing fails. Examples: canaries that
-  selected no course pages or no other pages, a `--pdf-dir` that matches no
-  term, or an empty `--grades-dir`.
+  selected no course pages or no other pages, or
+  an empty `--grades-dir`.
+- With `--pdf-dir`, a term without its PDF fails.
 - A canary redirected off `--site-url`, as from the beta to production,
   fails.
 - With `--grades-dir`, the visual dual-coder, once enabled, fails the run if

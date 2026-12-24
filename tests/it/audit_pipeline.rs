@@ -254,6 +254,6 @@ async fn a_pdf_dir_matching_no_term_fails_the_grand_total() {
     expect_that!(report.passed, eq(false));
     expect_that!(
         report.to_markdown(),
-        contains_substring("| `pdf_grand_total` | FAIL | checked nothing |")
+        contains_substring("| `pdf_grand_total` | FAIL | failed: pdf_grand_total_checksum |")
     );
 }

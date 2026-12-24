@@ -249,6 +249,7 @@ pub struct SectionRecord {
     pub course_number: String,
     pub course_name: String,
     pub section: String,
+    pub section_extra: String,
     pub num_grades: u32,
     pub reporting: SectionReporting,
     pub pdf_page: Option<PdfPage>,
