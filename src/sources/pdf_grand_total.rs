@@ -6,8 +6,9 @@
 //! 3. Provable per-column `A%..F%` bracket:
 //!    `g_obs / T <= pdf_g_pct / 100 <= (g_obs + U) / T` (+/- 0.15% PDF rounding).
 //!
-//! Four PDFs print `#Name?` in their `Grand Total` row. Their `University Total`
-//! row, always slightly above the `Grand Total`, bounds the count instead.
+//! Four PDFs print `#Name?` in their `Grand Total` row. One still has the count;
+//! in the others the `University Total` row, always slightly above the
+//! `Grand Total`, bounds it instead.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,8 +46,10 @@ pub struct PdfGrandTotal {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PdfTotal {
     Grand(PdfGrandTotal),
-    /// The `Grand Total` row is printed as `#Name?`; this is the grade count
-    /// of the `University Total` row.
+    /// The `Grand Total` row has its grade count, then `#Name?`.
+    GrandCountOnly(u64),
+    /// The whole `Grand Total` row is `#Name?`; this is the grade count of the
+    /// `University Total` row.
     UniversityOnly(u64),
 }
 
@@ -60,9 +63,14 @@ pub fn parse_total(page_text: &str) -> Option<PdfTotal> {
     if let Some(grand) = parse_grand_total_line(page_text) {
         return Some(PdfTotal::Grand(grand));
     }
-    page_text
+    let grand = page_text
         .lines()
-        .find(|line| line.contains("Grand Total") && line.contains("Name?"))?;
+        .filter_map(|line| line.split_once("Grand Total"))
+        .find(|(_, rest)| rest.contains("Name?"))?
+        .1;
+    if let Some(count) = grand.split('#').next().and_then(|n| n.trim().parse().ok()) {
+        return Some(PdfTotal::GrandCountOnly(count));
+    }
     let line = page_text
         .lines()
         .find_map(|line| line.split_once("University Total"))?
@@ -292,6 +300,7 @@ pub fn check_pdf_grand_totals(pdf_dir: &Path, records: &[SectionRecord]) -> Gate
     }
 
     let mut checked = 0_usize;
+    let mut count_only = Vec::new();
     let mut university_only = Vec::new();
     let mut failures: Vec<String> = missing_terms(&by_term.keys().copied().collect())
         .into_iter()
@@ -305,6 +314,18 @@ pub fn check_pdf_grand_totals(pdf_dir: &Path, records: &[SectionRecord]) -> Gate
         checked += 1;
         let result = match read_pdf_total(&pdf_path) {
             Ok(PdfTotal::Grand(total)) => verify_term_against_pdf_total(term, &rows, &total),
+            Ok(PdfTotal::GrandCountOnly(total)) => {
+                count_only.push(term.raw().to_string());
+                let csv: u64 = rows.iter().map(|r| u64::from(r.num_grades)).sum();
+                if csv == total {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "term {}: SUM(num_grades)={csv} != PDF Grand Total {total}",
+                        term.raw()
+                    ))
+                }
+            }
             Ok(PdfTotal::UniversityOnly(total)) => {
                 university_only.push(term.raw().to_string());
                 verify_term_against_university_total(term, &rows, total)
@@ -316,16 +337,12 @@ pub fn check_pdf_grand_totals(pdf_dir: &Path, records: &[SectionRecord]) -> Gate
 
     let outcome = if failures.is_empty() && checked > 0 {
         GateOutcome::Passed {
-            measured: if university_only.is_empty() {
-                format!("{checked} term PDFs exact Grand Total + provable A..F/GPA brackets")
-            } else {
-                format!(
-                    "{} term PDFs exact Grand Total + provable A..F/GPA brackets; {} with an unreadable one within 1% of the University Total ({})",
-                    checked - university_only.len(),
-                    university_only.len(),
-                    university_only.join(", ")
-                )
-            },
+            measured: format!(
+                "{} term PDFs exact Grand Total + provable A..F/GPA brackets; count only: [{}]; within 1% of University Total: [{}]",
+                checked - count_only.len() - university_only.len(),
+                count_only.join(", "),
+                university_only.join(", ")
+            ),
             bound: "0 count diff + exact redacted brackets".to_owned(),
         }
     } else {
@@ -366,6 +383,12 @@ mod tests {
             parse_total(UNREADABLE),
             Some(PdfTotal::UniversityOnly(151_575))
         );
+    }
+
+    #[test]
+    fn reads_the_grand_total_count_printed_before_name() {
+        let page = UNREADABLE.replace("Total          #Name?", "Total     153853#Name?");
+        assert_eq!(parse_total(&page), Some(PdfTotal::GrandCountOnly(153_853)));
     }
 
     #[test]

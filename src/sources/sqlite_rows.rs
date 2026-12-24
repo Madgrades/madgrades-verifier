@@ -25,7 +25,8 @@ struct GradeRow {
     academic_group: String,
     num_grades: u32,
     pdf_page: Option<u32>,
-    /// `None` for a redacted section.
+    /// `None` for a redacted section; `sqlite_redacted_null_invariant` checks
+    /// that the database gives nothing away about those.
     reported: Option<Reported>,
 }
 
@@ -95,9 +96,12 @@ impl From<&SectionRecord> for GradeRow {
     }
 }
 
+/// The count a NULL stands for in a report: no section has this many grades,
+/// so a count the build lost differs from the CSV's, even from a 0.
+const LOST: u32 = u32::MAX;
+
 fn count(row: &SqliteRow, column: &str) -> Result<u32, sqlx::Error> {
-    // A blank count reads as 0, as in the CSVs.
-    Ok(row.try_get::<Option<u32>, _>(column)?.unwrap_or(0))
+    Ok(row.try_get::<Option<u32>, _>(column)?.unwrap_or(LOST))
 }
 
 fn from_sqlite(row: &SqliteRow) -> Result<GradeRow, sqlx::Error> {
@@ -106,11 +110,17 @@ fn from_sqlite(row: &SqliteRow) -> Result<GradeRow, sqlx::Error> {
             .try_get::<Option<String>, _>(column)?
             .unwrap_or_default())
     };
+    let academic_group = text("academic_group_code")?;
+    let is_law = academic_group.eq_ignore_ascii_case("LAW");
     let reported = if row.try_get::<bool, _>("redacted")? {
         None
     } else {
         Some(Reported {
-            gpa_thousandths: row.try_get::<Option<f64>, _>("ave_gpa")?.map(thousandths),
+            // The Law School's scale goes to 4.3; the CSV reader drops its GPAs over 4.0.
+            gpa_thousandths: row
+                .try_get::<Option<f64>, _>("ave_gpa")?
+                .filter(|gpa| *gpa <= 4.0 || !is_law)
+                .map(thousandths),
             letters: [
                 count(row, "a_count")?,
                 count(row, "ab_count")?,
@@ -139,7 +149,7 @@ fn from_sqlite(row: &SqliteRow) -> Result<GradeRow, sqlx::Error> {
         course: text("course_number")?,
         section: text("section")?,
         section_extra: text("section_extra")?,
-        academic_group: text("academic_group_code")?,
+        academic_group,
         num_grades: row.try_get("num_grades")?,
         pdf_page: row.try_get("pdf_page")?,
         reported,
@@ -200,8 +210,8 @@ fn differences(mut csv: Vec<GradeRow>, mut db: Vec<GradeRow>) -> Vec<String> {
     }
 }
 
-/// Checks that the database has every CSV row exactly once, the same in every
-/// field, and no other.
+/// Checks that the database has every CSV row exactly once, with the same
+/// section, grades, GPA and PDF page, and no other.
 pub(super) async fn check_rows_match(
     conn: &mut SqliteConnection,
     records: &[SectionRecord],
@@ -223,7 +233,10 @@ pub(super) async fn check_rows_match(
     let mut found = differences(records.iter().map(GradeRow::from).collect(), db);
     let outcome = if found.is_empty() {
         GateOutcome::Passed {
-            measured: format!("{} rows the same in every field", records.len()),
+            measured: format!(
+                "{} rows with the same section, grades, GPA and PDF page",
+                records.len()
+            ),
             bound: "0 rows differ".to_owned(),
         }
     } else {
@@ -296,7 +309,10 @@ pub(super) async fn check_course_links(
 mod tests {
     use googletest::prelude::*;
 
+    use sqlx::Connection as _;
+
     use super::*;
+    use crate::domain::types::{Gpa, PdfPage, TermCode};
 
     fn row(section: &str, letters: [u32; 7]) -> GradeRow {
         GradeRow {
@@ -350,6 +366,116 @@ mod tests {
         expect_that!(
             differences(csv, db),
             elements_are![starts_with("only in the CSVs")]
+        );
+    }
+
+    fn record(reporting: SectionReporting) -> SectionRecord {
+        SectionRecord {
+            term_code: TermCode::parse(1264).unwrap(),
+            academic_group_code: "L&S".to_owned(),
+            subject_code: "266".to_owned(),
+            subject_abbreviation: "COMP SCI".to_owned(),
+            course_number: "252".to_owned(),
+            course_name: "Intro".to_owned(),
+            section: "001".to_owned(),
+            section_extra: String::new(),
+            num_grades: 20,
+            reporting,
+            pdf_page: Some(PdfPage::new(12).unwrap()),
+            source_ref: String::new(),
+        }
+    }
+
+    fn reported() -> SectionRecord {
+        record(SectionReporting::Reported {
+            reported_gpa: Some(Gpa::new(3.5).unwrap()),
+            letters: LetterCounts {
+                a: 10,
+                b: 10,
+                ..LetterCounts::default()
+            },
+            non_letters: NonLetterCounts::default(),
+        })
+    }
+
+    /// A database with one row matching `reported()`, after `change`.
+    async fn database(change: &str) -> SqliteConnection {
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let setup = "CREATE TABLE grades (term_code INTEGER, subject_code TEXT, course_number TEXT,
+               section TEXT, section_extra TEXT, academic_group_code TEXT, num_grades INTEGER,
+               redacted INTEGER, ave_gpa REAL, pdf_page INTEGER, a_count INTEGER, ab_count INTEGER,
+               b_count INTEGER, bc_count INTEGER, c_count INTEGER, d_count INTEGER, f_count INTEGER,
+               s_count INTEGER, u_count INTEGER, cr_count INTEGER, n_count INTEGER, p_count INTEGER,
+               i_count INTEGER, nw_count INTEGER, nr_count INTEGER, other_count INTEGER,
+               course_offering_id TEXT);
+             INSERT INTO grades VALUES (1264, '266', '252', '001', NULL, 'L&S', 20, 0, 3.5, 12,
+               10, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'cs252');
+             CREATE TABLE offerings (term_code INTEGER, subject_code TEXT, course_number TEXT,
+               course_offering_id TEXT);
+             INSERT INTO offerings VALUES (1264, '266', '252', 'cs252'), (1264, '266', '300', 'cs300');";
+        sqlx::raw_sql(setup).execute(&mut conn).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(change.to_owned()))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn
+    }
+
+    fn passed(gate: &GateReport) -> bool {
+        matches!(gate.outcome, GateOutcome::Passed { .. })
+    }
+
+    async fn rows_match(change: &str, csv: SectionRecord) -> bool {
+        passed(
+            &check_rows_match(&mut database(change).await, &[csv])
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn a_row_matches_its_csv_row_only_when_nothing_changed() {
+        expect_that!(rows_match("", reported()).await, eq(true));
+        for change in [
+            "UPDATE grades SET a_count = 9, ab_count = 1",
+            "UPDATE grades SET ab_count = NULL",
+            "UPDATE grades SET s_count = 1",
+            "UPDATE grades SET ave_gpa = 3.499",
+            "UPDATE grades SET ave_gpa = NULL",
+            "UPDATE grades SET num_grades = 21",
+            "UPDATE grades SET section_extra = 'A'",
+            "UPDATE grades SET pdf_page = 13",
+            "UPDATE grades SET redacted = 1",
+            "DELETE FROM grades",
+        ] {
+            expect_that!(rows_match(change, reported()).await, eq(false), "{change}");
+        }
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn a_redacted_row_matches_a_redacted_csv_row() {
+        let redact =
+            "UPDATE grades SET redacted = 1, ave_gpa = NULL, a_count = NULL, b_count = NULL";
+        expect_that!(
+            rows_match(redact, record(SectionReporting::Redacted)).await,
+            eq(true)
+        );
+    }
+
+    #[gtest]
+    #[tokio::test]
+    async fn a_grade_row_on_another_course_fails() {
+        let mut own = database("").await;
+        expect_that!(
+            passed(&check_course_links(&mut own).await.unwrap()),
+            eq(true)
+        );
+        let mut other = database("UPDATE grades SET course_offering_id = 'cs300'").await;
+        expect_that!(
+            passed(&check_course_links(&mut other).await.unwrap()),
+            eq(false)
         );
     }
 }

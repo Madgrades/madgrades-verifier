@@ -102,18 +102,21 @@ async fn check_redacted_null_invariant(
          WHERE redacted = 1
            AND (a_count IS NOT NULL OR ab_count IS NOT NULL OR b_count IS NOT NULL
                 OR bc_count IS NOT NULL OR c_count IS NOT NULL OR d_count IS NOT NULL
-                OR f_count IS NOT NULL)",
+                OR f_count IS NOT NULL OR ave_gpa IS NOT NULL
+                OR COALESCE(s_count,0)+COALESCE(u_count,0)+COALESCE(cr_count,0)+
+                   COALESCE(n_count,0)+COALESCE(p_count,0)+COALESCE(i_count,0)+
+                   COALESCE(nw_count,0)+COALESCE(nr_count,0)+COALESCE(other_count,0) > 0)",
     )
     .fetch_one(&mut *conn)
     .await?;
     let outcome = if bad == 0 {
         GateOutcome::Passed {
-            measured: "0 non-NULL redacted rows".to_owned(),
+            measured: "0 redacted rows with a GPA or counts".to_owned(),
             bound: "0".to_owned(),
         }
     } else {
         GateOutcome::Failed {
-            measured: format!("{bad} redacted rows with non-NULL counts"),
+            measured: format!("{bad} redacted rows with a GPA or counts"),
             bound: "0".to_owned(),
             examples: Vec::new(),
         }

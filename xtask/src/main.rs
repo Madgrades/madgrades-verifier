@@ -31,7 +31,8 @@ enum Task {
         /// Cache root directory (defaults to `~/.cache/madgrades-verifier`).
         #[arg(long)]
         cache_dir: Option<PathBuf>,
-        /// Commit of Madgrades/madgrades-pdf-archive to fetch the PDFs from.
+        /// Commit of Madgrades/madgrades-pdf-archive to fetch the PDFs from. PDFs already in
+        /// the cache are kept, whatever commit they came from.
         #[arg(long, default_value = "main")]
         pdf_commit: String,
         /// Skip downloading Registrar PDFs (only ensure course-db.sqlite is present).

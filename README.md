@@ -16,14 +16,15 @@ The checks and their thresholds live in [`verify.textproto`](verify.textproto).
    - each fall and spring term has the volume, subject coverage and
      campus-wide GPA you'd expect next to the terms around it.
 2. **Database census.** Every CSV row is in `course-db.sqlite` exactly
-   once, the same in every field, and no other row is. Each linked row is on
+   once, with the same section, grades, GPA and PDF page, and no other row
+   is. A redacted row gives away no GPA or counts. Each linked row is on
    a course listed under its own subject and number that term. Nothing here
    checks who taught a section: the grade reports don't say.
 3. **Primary-source audit.**
    - The grade count in each Registrar PDF's last-page Grand Total matches
      the extracted rows exactly, and its GPA and share of each letter fit
-     them. Four PDFs (1064, 1072, 1084 and 1094) print `#Name?` there, so
-     those terms must be at most 1% below the University Total instead.
+     them. Four PDFs print `#Name?` there: 1094 still has its count, and
+     1064, 1072 and 1084 must be at most 1% below the University Total.
    - Every term has a PDF, and no fall or spring is missing between two.
    - A seeded, stratified sample of sections is checked against the PDFs:
      60 per era across 1996 to 2005, 2006 to 2015 and 2016 to 2026.
