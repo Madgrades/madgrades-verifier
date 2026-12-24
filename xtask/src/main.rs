@@ -31,6 +31,9 @@ enum Task {
         /// Cache root directory (defaults to `~/.cache/madgrades-verifier`).
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+        /// Commit of Madgrades/madgrades-pdf-archive to fetch the PDFs from.
+        #[arg(long, default_value = "main")]
+        pdf_commit: String,
         /// Skip downloading Registrar PDFs (only ensure course-db.sqlite is present).
         #[arg(long, default_value_t = false)]
         skip_pdfs: bool,
@@ -125,11 +128,12 @@ async fn run() -> Result<ExitCode> {
         Task::Setup {
             grades_dir,
             cache_dir,
+            pdf_commit,
             skip_pdfs,
         } => {
             let grades = grades_dir.unwrap_or(default_grades);
             let cache = cache_dir.unwrap_or(default_cache);
-            run_setup(&grades, &cache, skip_pdfs).await?;
+            run_setup(&grades, &cache, (!skip_pdfs).then_some(&pdf_commit)).await?;
             Ok(ExitCode::SUCCESS)
         }
         Task::Verify {
@@ -164,7 +168,7 @@ async fn run() -> Result<ExitCode> {
     }
 }
 
-async fn run_setup(grades_dir: &Path, cache_dir: &Path, skip_pdfs: bool) -> Result<()> {
+async fn run_setup(grades_dir: &Path, cache_dir: &Path, pdf_commit: Option<&String>) -> Result<()> {
     let db_dir = cache_dir.join("course-data/course-db");
     fs::create_dir_all(&db_dir)?;
     if newest_sqlite_file(&cache_dir.join("course-data")).is_err() {
@@ -219,13 +223,14 @@ async fn run_setup(grades_dir: &Path, cache_dir: &Path, skip_pdfs: bool) -> Resu
         }
     }
 
-    if !skip_pdfs {
-        fetch_registrar_pdfs(grades_dir, &cache_dir.join("pdfs")).await?;
+    if let Some(commit) = pdf_commit {
+        fetch_registrar_pdfs(grades_dir, &cache_dir.join("pdfs"), commit).await?;
     }
     Ok(())
 }
 
-async fn fetch_registrar_pdfs(grades_dir: &Path, pdf_dir: &Path) -> Result<()> {
+/// Downloads each term's PDF, failing if any can't be.
+async fn fetch_registrar_pdfs(grades_dir: &Path, pdf_dir: &Path, commit: &str) -> Result<()> {
     fs::create_dir_all(pdf_dir)?;
     let mut terms: Vec<String> = fs::read_dir(grades_dir)
         .with_context(|| format!("reading {}", grades_dir.display()))?
@@ -257,24 +262,21 @@ async fn fetch_registrar_pdfs(grades_dir: &Path, pdf_dir: &Path) -> Result<()> {
         }
         let client = client.clone();
         let sem = Arc::clone(&sem);
+        let url = format!(
+            "https://raw.githubusercontent.com/Madgrades/madgrades-pdf-archive/{commit}/grades/{term}-grades.pdf"
+        );
         join_set.spawn(async move {
-            let _permit = sem.acquire_owned().await;
-            let url = format!(
-                "https://raw.githubusercontent.com/Madgrades/madgrades-pdf-archive/main/grades/{term}-grades.pdf"
-            );
-            let resp = client.get(&url).send().await;
-            match resp {
-                Ok(r) if r.status().is_success() => {
-                    if let Ok(bytes) = r.bytes().await {
-                        let _ = tokio::fs::write(&dest, bytes).await;
-                    }
-                }
-                Ok(r) => eprintln!("note: {term}-grades.pdf HTTP {}", r.status()),
-                Err(e) => eprintln!("note: {term}-grades.pdf failed: {e}"),
-            }
+            let _permit = sem.acquire_owned().await?;
+            let response = client.get(&url).send().await?.error_for_status()?;
+            let bytes = response.bytes().await?;
+            tokio::fs::write(&dest, bytes)
+                .await
+                .with_context(|| format!("writing {}", dest.display()))
         });
     }
-    while join_set.join_next().await.is_some() {}
+    while let Some(fetched) = join_set.join_next().await {
+        fetched??;
+    }
     Ok(())
 }
 
