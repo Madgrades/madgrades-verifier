@@ -2,15 +2,16 @@
 //! via `sqlx`, plus deterministic canary selection directly from `course-db.sqlite`
 //! (zero duplicated cross-listing heuristics).
 
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 use sqlx::{Connection as _, Row as _, SqliteConnection};
 use thiserror::Error;
 
+use super::sqlite_rows::{check_course_links, check_rows_match};
 use crate::domain::{
     gates::{GateOutcome, GateReport},
     parity::{ExpectedCourseCanary, ExpectedEntityCanary},
-    types::{Gpa, LetterCounts, PdfPage, SectionRecord, SectionReporting},
+    types::{Gpa, LetterCounts, PdfPage, SectionRecord},
 };
 
 #[derive(Debug, Error)]
@@ -26,46 +27,6 @@ pub struct SqliteCourseCanary {
     pub expected: ExpectedCourseCanary,
 }
 
-#[derive(Default, PartialEq, Eq)]
-struct CsvTermTotals {
-    rows: i64,
-    a: i64,
-    ab: i64,
-    b: i64,
-    bc: i64,
-    c: i64,
-    d: i64,
-    f: i64,
-    non_letters: i64,
-    redacted: i64,
-}
-
-fn summarize_csv_by_term(records: &[SectionRecord]) -> BTreeMap<u16, CsvTermTotals> {
-    let mut map: BTreeMap<u16, CsvTermTotals> = BTreeMap::new();
-    for rec in records {
-        let entry = map.entry(rec.term_code.raw()).or_default();
-        entry.rows += 1;
-        match rec.reporting {
-            SectionReporting::Redacted => entry.redacted += 1,
-            SectionReporting::Reported {
-                letters,
-                non_letters,
-                ..
-            } => {
-                entry.a += i64::from(letters.a);
-                entry.ab += i64::from(letters.ab);
-                entry.b += i64::from(letters.b);
-                entry.bc += i64::from(letters.bc);
-                entry.c += i64::from(letters.c);
-                entry.d += i64::from(letters.d);
-                entry.f += i64::from(letters.f);
-                entry.non_letters += i64::from(non_letters.total());
-            }
-        }
-    }
-    map
-}
-
 /// Runs 100% exact census checks comparing `records` (from `clean/grades/*.csv`)
 /// against `course-db.sqlite` and its materialized views (`mv_course`,
 /// `mv_course_terms`, `mv_subject`, `mv_instructor`).
@@ -77,7 +38,8 @@ pub async fn run_sqlite_census(
     let mut conn = SqliteConnection::connect(&url).await?;
     let mut gates = Vec::new();
 
-    gates.push(check_csv_to_sqlite_term_conservation(&mut conn, records).await?);
+    gates.push(check_rows_match(&mut conn, records).await?);
+    gates.push(check_course_links(&mut conn).await?);
     gates.push(check_redacted_null_invariant(&mut conn).await?);
     gates.push(check_small_section_redaction(&mut conn).await?);
     gates.push(check_unlinked_grade_budget(&mut conn, 25).await?);
@@ -88,96 +50,6 @@ pub async fn run_sqlite_census(
 
     conn.close().await?;
     Ok(gates)
-}
-
-async fn check_csv_to_sqlite_term_conservation(
-    conn: &mut SqliteConnection,
-    records: &[SectionRecord],
-) -> Result<GateReport, SqliteCensusError> {
-    let csv_totals = summarize_csv_by_term(records);
-    let rows = sqlx::query(
-        "SELECT term_code,
-                COUNT(*) AS row_cnt,
-                COALESCE(SUM(COALESCE(a_count,0)), 0) AS a_sum,
-                COALESCE(SUM(COALESCE(ab_count,0)), 0) AS ab_sum,
-                COALESCE(SUM(COALESCE(b_count,0)), 0) AS b_sum,
-                COALESCE(SUM(COALESCE(bc_count,0)), 0) AS bc_sum,
-                COALESCE(SUM(COALESCE(c_count,0)), 0) AS c_sum,
-                COALESCE(SUM(COALESCE(d_count,0)), 0) AS d_sum,
-                COALESCE(SUM(COALESCE(f_count,0)), 0) AS f_sum,
-                COALESCE(SUM(COALESCE(s_count,0)+COALESCE(u_count,0)+COALESCE(cr_count,0)+
-                             COALESCE(n_count,0)+COALESCE(p_count,0)+COALESCE(i_count,0)+
-                             COALESCE(nw_count,0)+COALESCE(nr_count,0)+COALESCE(other_count,0)), 0) AS non_letters,
-                COALESCE(SUM(CASE WHEN redacted = 1 THEN 1 ELSE 0 END), 0) AS redacted_cnt
-         FROM grades
-         GROUP BY term_code
-         ORDER BY term_code",
-    )
-    .fetch_all(&mut *conn)
-    .await?;
-
-    let mut db_totals: BTreeMap<u16, CsvTermTotals> = BTreeMap::new();
-    for row in rows {
-        let term: i64 = row.try_get("term_code")?;
-        if let Ok(term_u16) = u16::try_from(term) {
-            db_totals.insert(
-                term_u16,
-                CsvTermTotals {
-                    rows: row.try_get("row_cnt")?,
-                    a: row.try_get("a_sum")?,
-                    ab: row.try_get("ab_sum")?,
-                    b: row.try_get("b_sum")?,
-                    bc: row.try_get("bc_sum")?,
-                    c: row.try_get("c_sum")?,
-                    d: row.try_get("d_sum")?,
-                    f: row.try_get("f_sum")?,
-                    non_letters: row.try_get("non_letters")?,
-                    redacted: row.try_get("redacted_cnt")?,
-                },
-            );
-        }
-    }
-
-    let mut mismatches = Vec::new();
-    for (term, csv) in &csv_totals {
-        match db_totals.get(term) {
-            None => mismatches.push(format!("term {term} missing in course-db.sqlite")),
-            Some(db) if csv != db => {
-                mismatches.push(format!(
-                    "term {term}: csv(rows={}, a={}, f={}, nl={}, red={}) != db(rows={}, a={}, f={}, nl={}, red={})",
-                    csv.rows, csv.a, csv.f, csv.non_letters, csv.redacted,
-                    db.rows, db.a, db.f, db.non_letters, db.redacted
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    for term in db_totals.keys() {
-        if !csv_totals.contains_key(term) {
-            mismatches.push(format!("term {term} extra in course-db.sqlite"));
-        }
-    }
-
-    let outcome = if mismatches.is_empty() {
-        GateOutcome::Passed {
-            measured: format!(
-                "{} terms, {} sections exact per-column match (a..f + non-letter)",
-                csv_totals.len(),
-                records.len()
-            ),
-            bound: "0 diffs (100% census)".to_owned(),
-        }
-    } else {
-        GateOutcome::Failed {
-            measured: format!("{} term mismatches", mismatches.len()),
-            bound: "0 diffs (100% census)".to_owned(),
-            examples: mismatches.into_iter().take(10).collect(),
-        }
-    };
-    Ok(GateReport {
-        name: "sqlite_csv_term_conservation".to_owned(),
-        outcome,
-    })
 }
 
 async fn check_small_section_redaction(
@@ -230,18 +102,21 @@ async fn check_redacted_null_invariant(
          WHERE redacted = 1
            AND (a_count IS NOT NULL OR ab_count IS NOT NULL OR b_count IS NOT NULL
                 OR bc_count IS NOT NULL OR c_count IS NOT NULL OR d_count IS NOT NULL
-                OR f_count IS NOT NULL)",
+                OR f_count IS NOT NULL OR ave_gpa IS NOT NULL
+                OR COALESCE(s_count,0)+COALESCE(u_count,0)+COALESCE(cr_count,0)+
+                   COALESCE(n_count,0)+COALESCE(p_count,0)+COALESCE(i_count,0)+
+                   COALESCE(nw_count,0)+COALESCE(nr_count,0)+COALESCE(other_count,0) > 0)",
     )
     .fetch_one(&mut *conn)
     .await?;
     let outcome = if bad == 0 {
         GateOutcome::Passed {
-            measured: "0 non-NULL redacted rows".to_owned(),
+            measured: "0 redacted rows with a GPA or counts".to_owned(),
             bound: "0".to_owned(),
         }
     } else {
         GateOutcome::Failed {
-            measured: format!("{bad} redacted rows with non-NULL counts"),
+            measured: format!("{bad} redacted rows with a GPA or counts"),
             bound: "0".to_owned(),
             examples: Vec::new(),
         }

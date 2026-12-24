@@ -115,6 +115,7 @@ mod tests {
             course_number: num.to_string(),
             course_name: format!("Course {num}"),
             section: "001".to_owned(),
+            section_extra: String::new(),
             num_grades: grades,
             reporting: SectionReporting::Reported {
                 reported_gpa: None,

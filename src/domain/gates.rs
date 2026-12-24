@@ -495,6 +495,7 @@ mod tests {
             course_number: "101".to_owned(),
             course_name: "Intro".to_owned(),
             section: "001".to_owned(),
+            section_extra: String::new(),
             num_grades: a + b,
             reporting: SectionReporting::Reported {
                 reported_gpa: Some(Gpa::new(reported_gpa).unwrap()),

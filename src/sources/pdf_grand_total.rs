@@ -5,9 +5,13 @@
 //!    Law student counts `U`: `S / (N + U) <= pdf_gpa <= (S + 4*U) / (N + U)`.
 //! 3. Provable per-column `A%..F%` bracket:
 //!    `g_obs / T <= pdf_g_pct / 100 <= (g_obs + U) / T` (+/- 0.15% PDF rounding).
+//!
+//! Four PDFs print `#Name?` in their `Grand Total` row. One still has the count;
+//! in the others the `University Total` row, always slightly above the
+//! `Grand Total`, bounds it instead.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -25,7 +29,7 @@ pub enum PdfTotalError {
     PdfInfo { path: PathBuf, detail: String },
     #[error("pdftotext failed for {}: {detail}", path.display())]
     PdfToText { path: PathBuf, detail: String },
-    #[error("Grand Total row not found on last page of {}", path.display())]
+    #[error("no readable total row on last page of {}", path.display())]
     MissingGrandTotal { path: PathBuf },
 }
 
@@ -36,6 +40,64 @@ pub struct PdfGrandTotal {
     pub ave_gpa: Gpa,
     /// Percentages (0.0..=100.0) for `[A, AB, B, BC, C, D, F]`.
     pub letter_pcts: [f64; 7],
+}
+
+/// What a Registrar PDF's last page gives to check a term against.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PdfTotal {
+    Grand(PdfGrandTotal),
+    /// The `Grand Total` row has its grade count, then `#Name?`.
+    GrandCountOnly(u64),
+    /// The whole `Grand Total` row is `#Name?`; this is the grade count of the
+    /// `University Total` row.
+    UniversityOnly(u64),
+}
+
+/// How far below the `University Total` a term's grade count may be. In the 56
+/// PDFs that print both rows, the `Grand Total` is 0% to 0.8% below it.
+const MAX_BELOW_UNIVERSITY: f64 = 0.01;
+
+/// Parses the last page's total: the `Grand Total`, or the `University Total`
+/// when the `Grand Total` row is there but unreadable.
+pub fn parse_total(page_text: &str) -> Option<PdfTotal> {
+    if let Some(grand) = parse_grand_total_line(page_text) {
+        return Some(PdfTotal::Grand(grand));
+    }
+    let grand = page_text
+        .lines()
+        .filter_map(|line| line.split_once("Grand Total"))
+        .find(|(_, rest)| rest.contains("Name?"))?
+        .1;
+    if let Some(count) = grand.split('#').next().and_then(|n| n.trim().parse().ok()) {
+        return Some(PdfTotal::GrandCountOnly(count));
+    }
+    let line = page_text
+        .lines()
+        .find_map(|line| line.split_once("University Total"))?
+        .1;
+    let count = line.split_whitespace().next()?.replace(',', "");
+    Some(PdfTotal::UniversityOnly(count.parse().ok()?))
+}
+
+/// Checks a term's grade count against its PDF's `University Total`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "term grade counts are far below 2^53"
+)]
+fn verify_term_against_university_total(
+    term_code: TermCode,
+    term_records: &[&SectionRecord],
+    university: u64,
+) -> Result<(), String> {
+    let csv: u64 = term_records.iter().map(|r| u64::from(r.num_grades)).sum();
+    let low = university as f64 * (1.0 - MAX_BELOW_UNIVERSITY);
+    if csv > university || (csv as f64) < low {
+        return Err(format!(
+            "term {}: SUM(num_grades)={csv} not within 1% below the PDF University Total {university}",
+            term_code.raw()
+        ));
+    }
+    Ok(())
 }
 
 fn parse_pct_token(tok: &str) -> Option<f64> {
@@ -83,9 +145,9 @@ fn locate_term_pdf(pdf_dir: &Path, term_code: TermCode) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
-/// Extracts the `Grand Total` row from the last page of `pdf_path` via
+/// Extracts the total row from the last page of `pdf_path` via
 /// `pdfinfo` + `pdftotext`.
-pub fn read_pdf_grand_total(pdf_path: &Path) -> Result<PdfGrandTotal, PdfTotalError> {
+pub fn read_pdf_total(pdf_path: &Path) -> Result<PdfTotal, PdfTotalError> {
     let info = Command::new("pdfinfo")
         .arg(pdf_path)
         .output()
@@ -127,7 +189,7 @@ pub fn read_pdf_grand_total(pdf_path: &Path) -> Result<PdfGrandTotal, PdfTotalEr
         });
     }
     let stdout = String::from_utf8_lossy(&text.stdout);
-    parse_grand_total_line(&stdout).ok_or_else(|| PdfTotalError::MissingGrandTotal {
+    parse_total(&stdout).ok_or_else(|| PdfTotalError::MissingGrandTotal {
         path: pdf_path.to_path_buf(),
     })
 }
@@ -218,8 +280,19 @@ pub fn verify_term_against_pdf_total(
     Ok(())
 }
 
-/// Checks every term that has a PDF under `pdf_dir` against its last-page
-/// `Grand Total` row.
+/// Fall and spring terms between the first and last in `terms` that aren't in it.
+fn missing_terms(terms: &BTreeSet<TermCode>) -> Vec<u16> {
+    let (Some(first), Some(last)) = (terms.first(), terms.last()) else {
+        return Vec::new();
+    };
+    (first.raw()..=last.raw())
+        .filter(|raw| matches!(raw % 10, 2 | 4))
+        .filter(|raw| !terms.iter().any(|term| term.raw() == *raw))
+        .collect()
+}
+
+/// Checks every term against the totals on its PDF's last page. A term without
+/// a PDF fails, as does a fall or spring missing between two terms.
 pub fn check_pdf_grand_totals(pdf_dir: &Path, records: &[SectionRecord]) -> GateReport {
     let mut by_term: BTreeMap<TermCode, Vec<&SectionRecord>> = BTreeMap::new();
     for rec in records {
@@ -227,37 +300,54 @@ pub fn check_pdf_grand_totals(pdf_dir: &Path, records: &[SectionRecord]) -> Gate
     }
 
     let mut checked = 0_usize;
-    let mut failures = Vec::new();
+    let mut count_only = Vec::new();
+    let mut university_only = Vec::new();
+    let mut failures: Vec<String> = missing_terms(&by_term.keys().copied().collect())
+        .into_iter()
+        .map(|raw| format!("term {raw}: no CSV rows"))
+        .collect();
     for (term, rows) in by_term {
         let Some(pdf_path) = locate_term_pdf(pdf_dir, term) else {
+            failures.push(format!("term {}: no PDF", term.raw()));
             continue;
         };
         checked += 1;
-        match read_pdf_grand_total(&pdf_path) {
-            Ok(total) => {
-                if let Err(msg) = verify_term_against_pdf_total(term, &rows, &total) {
-                    failures.push(msg);
+        let result = match read_pdf_total(&pdf_path) {
+            Ok(PdfTotal::Grand(total)) => verify_term_against_pdf_total(term, &rows, &total),
+            Ok(PdfTotal::GrandCountOnly(total)) => {
+                count_only.push(term.raw().to_string());
+                let csv: u64 = rows.iter().map(|r| u64::from(r.num_grades)).sum();
+                if csv == total {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "term {}: SUM(num_grades)={csv} != PDF Grand Total {total}",
+                        term.raw()
+                    ))
                 }
             }
-            Err(err) => failures.push(err.to_string()),
-        }
+            Ok(PdfTotal::UniversityOnly(total)) => {
+                university_only.push(term.raw().to_string());
+                verify_term_against_university_total(term, &rows, total)
+            }
+            Err(err) => Err(err.to_string()),
+        };
+        failures.extend(result.err());
     }
 
-    let outcome = if checked == 0 {
-        GateOutcome::SkippedNoBaseline {
-            reason: format!("no matching term PDFs found in {}", pdf_dir.display()),
-        }
-    } else if failures.is_empty() {
+    let outcome = if failures.is_empty() && checked > 0 {
         GateOutcome::Passed {
-            measured: format!("{checked} term PDFs exact Grand Total + provable A..F/GPA brackets"),
+            measured: format!(
+                "{} term PDFs exact Grand Total + provable A..F/GPA brackets; count only: [{}]; within 1% of University Total: [{}]",
+                checked - count_only.len() - university_only.len(),
+                count_only.join(", "),
+                university_only.join(", ")
+            ),
             bound: "0 count diff + exact redacted brackets".to_owned(),
         }
     } else {
         GateOutcome::Failed {
-            measured: format!(
-                "{} / {checked} term PDFs failed Grand Total check",
-                failures.len()
-            ),
+            measured: format!("{} problems; read {checked} term PDFs", failures.len()),
             bound: "0 count diff + exact redacted brackets".to_owned(),
             examples: failures.into_iter().take(10).collect(),
         }
@@ -283,6 +373,78 @@ mod tests {
         assert!((gt.letter_pcts[6] - 0.7).abs() < 1e-6);
     }
 
+    const UNREADABLE: &str = "\
+        University Total     151575      3.285       38.6    19.0     18.3\n\
+        Grand Total          #Name?      #Name?      Name?   Name?    Name?\n";
+
+    #[test]
+    fn reads_the_university_total_when_the_grand_total_is_unreadable() {
+        assert_eq!(
+            parse_total(UNREADABLE),
+            Some(PdfTotal::UniversityOnly(151_575))
+        );
+    }
+
+    #[test]
+    fn reads_the_grand_total_count_printed_before_name() {
+        let page = UNREADABLE.replace("Total          #Name?", "Total     153853#Name?");
+        assert_eq!(parse_total(&page), Some(PdfTotal::GrandCountOnly(153_853)));
+    }
+
+    #[test]
+    fn a_page_without_a_grand_total_row_has_no_total() {
+        assert_eq!(parse_total("University Total 151575 3.285"), None);
+    }
+
+    #[test]
+    fn bounds_a_term_by_the_university_total() {
+        let term = TermCode::parse(1064).unwrap();
+        let check =
+            |grades| verify_term_against_university_total(term, &[&section(1064, grades)], 151_575);
+        assert!(check(151_226).is_ok());
+        assert!(check(151_576).is_err());
+        // A subject dropped.
+        assert!(check(145_000).is_err());
+    }
+
+    #[test]
+    fn finds_a_fall_or_spring_missing_between_terms() {
+        let terms = |raw: &[u16]| {
+            raw.iter()
+                .map(|t| TermCode::parse(*t).unwrap())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(missing_terms(&terms(&[1152, 1154, 1164])), vec![1162]);
+        assert_eq!(
+            missing_terms(&terms(&[994, 1002, 1004, 1006, 1012])),
+            Vec::<u16>::new()
+        );
+    }
+
+    #[test]
+    fn a_term_without_a_pdf_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = check_pdf_grand_totals(dir.path(), &[section(1264, 20)]);
+        assert!(matches!(gate.outcome, GateOutcome::Failed { .. }));
+    }
+
+    fn section(term: u16, num_grades: u32) -> SectionRecord {
+        SectionRecord {
+            term_code: TermCode::parse(term).unwrap(),
+            academic_group_code: "L&S".to_owned(),
+            subject_code: "266".to_owned(),
+            subject_abbreviation: "COMP SCI".to_owned(),
+            course_number: "300".to_owned(),
+            course_name: "Test".to_owned(),
+            section: "001".to_owned(),
+            section_extra: String::new(),
+            num_grades,
+            reporting: SectionReporting::Redacted,
+            pdf_page: None,
+            source_ref: String::new(),
+        }
+    }
+
     #[test]
     fn catches_c_to_d_column_shift_against_grand_total_bracket() {
         let pdf = PdfGrandTotal {
@@ -299,6 +461,7 @@ mod tests {
             course_number: "300".to_owned(),
             course_name: "Test".to_owned(),
             section: "001".to_owned(),
+            section_extra: String::new(),
             num_grades: 100,
             reporting: SectionReporting::Reported {
                 reported_gpa: Some(Gpa::new(3.0).unwrap()),
